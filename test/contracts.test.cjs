@@ -38,15 +38,19 @@ test('minimal package exports, bundle and metadata resources are self-contained'
 });
 
 test('red-line scan: Node builtins only, no listener, proxy, exec mode or injection assignments', () => {
-  const imports = [...source.matchAll(/require\(['"]([^'"]+)['"]\)/g)].map(m => m[1]);
-  assert.ok(imports.length > 0);
-  assert.ok(imports.every(i => i.startsWith('node:')));
-  assert.ok(imports.every(i => !/^node:(?:net|tls|http|https|http2|dgram)$/.test(i)));
-  // Strip comments so documented prohibitions do not produce false positives.
+  const relayDir = path.join(root, 'relay');
+  const sources = [source, ...fs.readdirSync(relayDir).filter(f => f.endsWith('.cjs')).sort().map(f => fs.readFileSync(path.join(relayDir, f), 'utf8'))];
+  for (const text of sources) {
+    const imports = [...text.matchAll(/require\(['"]([^'"]+)['"]\)/g)].map(m => m[1]);
+    assert.ok(imports.every(i => i.startsWith('node:') || i.startsWith('./') || i.startsWith('../')));
+    assert.ok(imports.every(i => !/^node:(?:net|tls|http|https|http2|dgram)$/.test(i)));
+    // Strip comments so documented prohibitions do not produce false positives.
+    const active = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    assert.doesNotMatch(active, /\.listen\s*\(|\bcreateServer\s*\(|\bfetch\s*\(/);
+    assert.doesNotMatch(active, /(?:\b(?:baseInstructions|developerInstructions|systemPrompt)|['"](?:baseInstructions|developerInstructions|systemPrompt)['"])\s*[:=]/);
+    assert.doesNotMatch(active, /['"]exec['"]\s*,|codex\s+exec\b|\/v1\/(?:responses|chat\/completions)/);
+  }
   const active = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  assert.doesNotMatch(active, /\.listen\s*\(|\bcreateServer\s*\(|\bfetch\s*\(/);
-  assert.doesNotMatch(active, /(?:\b(?:baseInstructions|developerInstructions|systemPrompt)|['"](?:baseInstructions|developerInstructions|systemPrompt)['"])\s*[:=]/);
-  assert.doesNotMatch(active, /['"]exec['"]\s*,|codex\s+exec\b|\/v1\/(?:responses|chat\/completions)/);
   assert.match(active, /'app-server', '--stdio'/);
 });
 

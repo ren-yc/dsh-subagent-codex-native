@@ -46,14 +46,15 @@ const env = {
 };
 let status = 1;
 try {
-  for (const name of ['index.cjs', 'test', 'scripts', 'package.json', 'cordis.patch.yml', 'locale', 'icon.svg', 'README.md', 'README.zh.md']) {
+  for (const name of ['index.cjs', 'relay', 'test', 'scripts', 'package.json', 'cordis.patch.yml', 'locale', 'icon.svg', 'README.md', 'README.zh.md']) {
     const from = path.join(root, name);
     if (fs.existsSync(from)) fs.cpSync(from, path.join(suite, name), { recursive: true });
   }
   fs.writeFileSync(path.join(codexHome, 'config.toml'), 'model_provider = "isolated_mock"\n[model_providers.isolated_mock]\nname = "Isolated mock"\nbase_url = "http://127.0.0.1:9/v1"\nwire_api = "responses"\n');
   const listScripts = dir => fs.readdirSync(dir, { withFileTypes: true }).flatMap(e => e.isDirectory() ? listScripts(path.join(dir, e.name)) : e.name.endsWith('.cjs') ? [path.join(dir, e.name)] : []);
   const scripts = [...listScripts(path.join(suite, 'test')), ...listScripts(path.join(suite, 'scripts'))];
-  const files = [path.join(suite, 'index.cjs'), ...scripts];
+  const relayFiles = listScripts(path.join(suite, 'relay'));
+  const files = [path.join(suite, 'index.cjs'), ...relayFiles, ...scripts];
   for (const file of files) {
     const check = spawnSync(process.execPath, ['--check', file], { cwd: suite, env, encoding: 'utf8', windowsHide: true, timeout: 10000 });
     if (check.status !== 0) throw new Error(check.stderr || String(check.error || 'syntax check failed'));
@@ -71,7 +72,7 @@ try {
     const packed = Array.isArray(packReport) ? packReport : Object.values(packReport || {});
     if (packed.length !== 1 || !Array.isArray(packed[0]?.files)) throw new Error('Expected exactly one package with a file list');
     const paths = new Set(packed[0].files.map(f => f.path));
-    const required = ['package.json', 'index.cjs', 'cordis.patch.yml', 'README.md', 'README.zh.md', 'icon.svg', 'locale/en.json', 'locale/zh.json', ...scripts.map(p => path.relative(suite, p).split(path.sep).join('/'))];
+    const required = ['package.json', 'index.cjs', 'cordis.patch.yml', 'README.md', 'README.zh.md', 'icon.svg', 'locale/en.json', 'locale/zh.json', ...relayFiles.map(p => path.relative(suite, p).split(path.sep).join('/')), ...scripts.map(p => path.relative(suite, p).split(path.sep).join('/'))];
     for (const file of required) if (!paths.has(file)) throw new Error('Missing packed file: ' + file);
     for (const file of paths) if (!required.includes(file)) throw new Error('Unexpected packed file: ' + file);
     process.stdout.write('Package: ' + paths.size + ' expected files; npm pack --dry-run --offline --ignore-scripts passed\n');

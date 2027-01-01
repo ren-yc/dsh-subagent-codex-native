@@ -14,6 +14,7 @@
   "main": "./index.cjs",
   "exports": {
     ".": "./index.cjs",
+    "./relay-tools": "./relay/tools.cjs",
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./locale/*.json": "./locale/*.json",
@@ -28,6 +29,7 @@
   },
   "files": [
     "index.cjs",
+    "relay",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

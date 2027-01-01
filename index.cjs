@@ -36,6 +36,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { normalizeRelayConfig, applyRelayHost } = require('./relay/host.cjs');
 
 const name = 'subagent-codex-native';
 const inject = ['tools'];
@@ -2728,6 +2729,7 @@ function validateConfig(rawConfig) {
     }
     approvalTimeoutMs = cfg.approvalTimeoutMs;
   }
+  const relay = normalizeRelayConfig(cfg.relay);
   return {
     codexBin: isNonEmptyString(cfg.codexBin) ? cfg.codexBin : 'codex',
     launcher: isNonEmptyString(cfg.launcher) ? cfg.launcher : undefined,
@@ -2739,12 +2741,14 @@ function validateConfig(rawConfig) {
     extraArgs,
     approvalTimeoutMs,
     clientName: isNonEmptyString(cfg.clientName) ? cfg.clientName : 'codex-tui',
+    relay,
   };
 }
 
 function apply(ctx, rawConfig) {
   const config = validateConfig(rawConfig);
   ctx.logger?.info?.(`dsh-subagent-codex-native starting (auxiliary reviewer activates reactively when DSH 0.4 services are available; sandbox=${config.sandbox}, network=${config.networkAccess})`);
+  applyRelayHost(ctx, config);
 
   const client = new AppServerClient({
     codexBin: config.codexBin,
