@@ -68,7 +68,7 @@ function makeBroker(overrides = {}) {
   const f = fixture();
   const cwd = f.cwd;
   const header = childHeader({ cwd });
-  const config = normalizeRelayConfig({ enabled: true });
+  const config = normalizeRelayConfig({ enabled: true, stateDir: path.join(f.root, 'relay-state') });
   const baseConfig = {
     codexBin: process.execPath,
     launcher: process.execPath,
@@ -329,6 +329,21 @@ test('relay adapter rejects auxiliary compaction requests and non-single relay t
   broker.dispose();
 });
 
+test('relay adapter rejects model changes through resolution and direct streams', async () => {
+  const { broker } = makeBroker();
+  const adapter = new RelayLlmAdapter({ broker });
+  for (const route of [
+    { provider: PROVIDER, model: 'other-model' },
+    { provider: 'ordinary-provider', model: MODEL },
+  ]) {
+    await assert.rejects(() => adapter.resolveModel(route.provider, route.model), /do not support model switching.*Restore/);
+    await assert.rejects(() => collect(adapter.stream(firstRequest(route))), /do not support model switching.*Restore/);
+  }
+  assert.equal(broker.getState('child-1'), undefined, 'invalid routes never create worker state');
+  assert.equal((await adapter.resolveModel(PROVIDER, MODEL)).id, MODEL);
+  broker.dispose();
+});
+
 test('relay adapter drives broker steps: running polls, completed yields final text', async () => {
   const { broker } = makeBroker({ relay: { waitSliceMs: 15 } });
   const adapter = new RelayLlmAdapter({ broker });
@@ -533,6 +548,92 @@ test('relay adapter works with real DSH LlmRuntime image pricing lookup', async 
   broker.dispose();
 });
 
+test('real Cordis relay guards reject switched routes and compaction before ordinary model calls', async (t) => {
+  const installs = JSON.parse(process.env.DSH_TEST_INSTALLS || '[]');
+  if (!installs.length) {
+    t.skip('Pass --dsh PATH to validate against a real installed DSH');
+    return;
+  }
+  const anchor = createRequire(path.join(installs[0], 'package.json'));
+  const load = (name) => import(pathToFileURL(anchor.resolve(name)).href);
+  const [{ Context }, { LlmAdapter, LlmRuntime }, { createScope, scopeTarget }] = await Promise.all([
+    load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-llm'), load('@deepseek-ai/dsh-scope'),
+  ]);
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  await ctx.plugin(LlmRuntime).await();
+  const calls = { metadata: 0, stream: 0 };
+  class OrdinaryAdapter extends LlmAdapter {
+    providerInfo(provider) { return { id: provider, name: 'Ordinary test provider' }; }
+    async resolveModel(provider, model) {
+      calls.metadata += 1;
+      return { provider, id: model, name: model };
+    }
+    async *stream() {
+      calls.stream += 1;
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    }
+  }
+  const llm = ctx.get('llm');
+  llm.registerAdapter(['ordinary-provider'], new OrdinaryAdapter());
+  const headers = new Map([
+    ['child-1', childHeader()],
+    ['parent-1', childHeader({ id: 'parent-1', origin: 'user', parentSession: undefined, delegationDepth: 0, agentPreset: 'standard' })],
+    ['other-child', childHeader({ id: 'other-child', agentPreset: 'other-preset' })],
+    ['ordinary-session', childHeader({ id: 'ordinary-session', origin: 'user' })],
+  ]);
+  ctx.provide('sessions', { get: (id) => headers.has(id) ? { header: headers.get(id) } : undefined });
+  ctx.provide('tools', { register() { return () => {}; } });
+  let registrationReady;
+  const registered = new Promise((resolve) => { registrationReady = resolve; });
+  ctx.provide('agentPresets', { async register() { registrationReady(); return async () => {}; } });
+  const relay = normalizeRelayConfig({ enabled: true, registerSubagentTool: false });
+  const hostFiber = ctx.plugin({
+    name: 'relay-guard-host-test',
+    apply(c) { applyRelayHost(c, { relay, workspaceRoots: [process.cwd()] }); },
+  });
+  await hostFiber.await();
+  await registered;
+  const presetKey = {};
+  const presetScope = createScope(ctx, presetKey);
+  await presetScope.ctx.plugin(toolsPlugin).await();
+  const childKey = {};
+  createScope(ctx, childKey, { parent: presetKey });
+  const ordinaryKey = {};
+  createScope(ctx, ordinaryKey);
+  const ordinaryRoute = { provider: 'ordinary-provider', model: 'ordinary-model' };
+  const runPreStep = (key, sessionId, route) => ctx.waterfall(scopeTarget({}, key), 'agent/pre-step', {
+    agent: { id: sessionId }, modelSelection: route, messages: [],
+  }, async () => {
+    await llm.prepareCall(route);
+    return { kind: 'enter', messages: [] };
+  });
+
+  await assert.rejects(() => runPreStep(childKey, 'child-1', ordinaryRoute), /do not support model switching.*Restore/);
+  await assert.rejects(() => runPreStep(childKey, 'child-1', { provider: PROVIDER, model: 'other-model' }), /Restore/);
+  assert.deepEqual(calls, { metadata: 0, stream: 0 }, 'pre-step guard runs before metadata resolution');
+  assert.equal((await runPreStep(childKey, 'child-1', { provider: PROVIDER, model: MODEL })).kind, 'enter');
+  for (const sessionId of ['parent-1', 'other-child', 'ordinary-session']) {
+    assert.equal((await runPreStep(childKey, sessionId, ordinaryRoute)).kind, 'enter', 'shared preset scope still validates child identity');
+  }
+  assert.equal((await runPreStep(ordinaryKey, 'parent-1', ordinaryRoute)).kind, 'enter');
+  calls.metadata = 0;
+
+  for (const route of [ordinaryRoute, { provider: PROVIDER, model: MODEL }]) {
+    await assert.rejects(async () => collect(llm.stream(firstRequest({ ...route, purpose: 'compaction' }))), /compaction is not supported.*without running \/compact/);
+  }
+  await assert.rejects(async () => collect(llm.stream(firstRequest(ordinaryRoute))), /do not support model switching.*Restore/);
+  assert.deepEqual(calls, { metadata: 0, stream: 0 }, 'stream guard rejects compaction before resolving any ordinary model');
+  const chunks = await collect(llm.stream(firstRequest()));
+  assert.equal(chunks[2].block.name, TOOL_NAME, 'normal child continues through the relay adapter');
+  for (const sessionId of ['parent-1', 'other-child', 'ordinary-session', 'unrelated-session']) {
+    await collect(llm.stream(firstRequest({ ...ordinaryRoute, sessionId, purpose: 'compaction' })));
+  }
+  assert.deepEqual(calls, { metadata: 4, stream: 4 }, 'ordinary sessions retain their compaction and provider routes');
+  await presetScope.dispose();
+  assert.equal((await runPreStep(childKey, 'child-1', ordinaryRoute)).kind, 'enter', 'preset guard is removed with its scope');
+});
+
 test('host preset registration is cleaned up when fiber disposes mid-register or register fails', async (t) => {
   const installs = JSON.parse(process.env.DSH_TEST_INSTALLS || '[]');
   if (!installs.length) {
@@ -596,6 +697,7 @@ test('relay tool registers and verifies child identity and hidden-tool enforceme
   };
   const ctx = {
     tools,
+    on() { return () => {}; },
     get(name) {
       if (name === SERVICE_NAME) return broker;
       if (name === 'tools') return tools;

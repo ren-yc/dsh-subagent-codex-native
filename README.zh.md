@@ -69,9 +69,11 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 
 - `list_agents`、`send_message`、`interrupt_agent` 以及原生完成通知均按普通本地 DSH 子代理工作；`subagent_codex` 与 relay 子代理进入 DSH 原生 catalog、UI 与控制工具。
 - Codex turn 运行期间，lead 新消息通过 `turn/steer`（携带 `expectedTurnId` 与 `clientUserMessageId`）注入当前 turn。若 turn 恰好在 steer 到达前完成，未投递的消息会立即在同一 Codex thread 上开启新 turn 补发，不会丢失。
-- RPC 超时或应答丢失绝不盲目重发：broker 按 `clientUserMessageId`（持久化在 Codex `paginated` 历史中）对照服务端 turn/item 历史对账；无法确认前返回 `uncertain` 并持续轮询对账。
+- RPC 超时或应答丢失绝不盲目重发：broker 按 `clientUserMessageId`（持久化在 Codex `paginated` 历史中）对照服务端 turn/item 历史对账。其他消息的相同文本不能证明本次已送达；历史查询失败或不完整时保持 `uncertain`。对账预算耗尽后结束当前 DSH 轮次并明确失败，同时保留未确认提交，供后续继续对账。
 - 取消（工具 signal abort、`interrupt_agent`、浏览器 Stop）会立即触发子代理代次栅栏并中断 Codex turn；取消后仍可在同一 Codex thread 上继续下发新任务。
 - 线程绑定与已处理消息 id 同时保存在原子 `stateDir` 快照和子代理 DSH Session 的插件记录中，恢复时交叉核对。若两处 `threadId` 冲突，或绑定的 Codex rollout 缺失/损坏，会明确报错，绝不静默新建 thread 冒充续跑；每次执行与恢复后都重新校验权限沙箱。
+- 恢复采用最新完整输入状态并保留取消标记，保证明确未送达的消息仍可投递。Stop 会立即将输入 id 保存到独立取消账本，覆盖首次 Codex thread 绑定前、RPC 等待中及 child 锁等待中的场景；停止前已排队的调用也不能继续提交。账本使用 `stateDir/cancellations` 快照与可忽略的 Session 记录（`plugin:dsh-subagent-codex-native/relay-cancellation`）。任一路径完成持久化后，取消指令才具备冷恢复保证；持久化失败会明确报告。新提交必须先成功保存到持久化快照或已刷盘的 Session 记录；两条存储路径均失败时不发送请求。
+- relay 子会话使用固定模型路由。误改模型选择后，会在调用其他模型前明确拒绝执行并提示恢复准确的 relay 路由；选择器本身仍可编辑。relay 子会话也拒绝 DSH 压缩，包括指定独立摘要模型的请求；Codex 自行管理自身历史。
 - `relay.enabled: true` 时默认隐藏六个直接工具；设置 `directTools: 'always'` 或 `relay.exposeDirectTools: true` 可同时暴露。
 - 首版边界：支持文本任务与 lead→child 消息；暂不支持 Codex 反向调用 DSH 协作工具、Team/workflow 集成、structured output、多模态输入、子代理模型切换及 Codex 内部轨迹 UI 展示。
 

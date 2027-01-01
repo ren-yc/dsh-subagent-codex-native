@@ -1,6 +1,8 @@
 'use strict';
 
 const { SERVICE_NAME, TOOL_NAME } = require('./constants.cjs');
+const { assertRelayRoute } = require('./adapter.cjs');
+const { isDelegatedChildHeader } = require('./identity.cjs');
 
 const name = 'codex-native-relay-tools';
 const inject = ['tools', SERVICE_NAME];
@@ -34,6 +36,15 @@ function apply(ctx) {
   const tools = ctx.get('tools');
   if (!tools) throw new Error('codex-native-relay-tools: tools service is unavailable');
 
+  ctx.on('agent/pre-step', async ({ agent, modelSelection }, next) => {
+    const sessionId = agent?.id === undefined ? undefined : String(agent.id);
+    const header = sessionId === undefined ? undefined : broker.sessionHeader(sessionId);
+    if (!isDelegatedChildHeader(header, broker.presetId)
+      || (header.id !== undefined && String(header.id) !== sessionId)) return next();
+    assertRelayRoute(modelSelection, broker.config.relay);
+    return next();
+  }, { prepend: true });
+
   const definition = {
     name: TOOL_NAME,
     description: 'Advance the local Codex native worker bound to this child session. This is the only tool available inside the Codex relay preset; the host broker owns the worker state. Pass the `poll` sequence number given to you so each call is distinct.',
@@ -43,7 +54,6 @@ function apply(ctx) {
       properties: {
         poll: {
           type: 'integer',
-          minimum: 1,
           description: 'Monotonic poll sequence number provided by the relay driver to distinguish progress checks.',
         },
       },
@@ -56,6 +66,9 @@ function apply(ctx) {
     execute: async (args, exec) => {
       if (!exec || !exec.agent) {
         throw new Error('codex_relay_step requires a calling child Agent');
+      }
+      if (args?.poll !== undefined && (!Number.isSafeInteger(args.poll) || args.poll < 1)) {
+        throw new Error('codex_relay_step: poll must be a positive safe integer');
       }
       const visibleTools = tools.getAll(exec.agent).map((tool) => tool.name);
       const hiddenNames = ['bash', 'pwsh', 'read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'workflow', 'run_code', 'skill', 'web_fetch'];

@@ -60,6 +60,35 @@ for (const install of installs) {
   const anchor = createRequire(path.join(install, 'package.json'));
   const version = JSON.parse(fs.readFileSync(path.join(install, 'package.json'), 'utf8')).version;
   const load = name => import(pathToFileURL(anchor.resolve(name)).href);
+  test('DSH ' + version + ': relay polling schema registers and validates optional polls', async t => {
+    const [cordis, toolApi] = await Promise.all([load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-tools')]);
+    const toolsPlugin = require('../relay/tools.cjs');
+    const { SERVICE_NAME, TOOL_NAME } = require('../relay/constants.cjs');
+    const ctx = new cordis.Context();
+    t.after(() => ctx.fiber.dispose());
+    const definitions = new Map();
+    ctx.provide(SERVICE_NAME, {});
+    ctx.provide('tools', {
+      register(definition) {
+        toolApi.assertObjectJsonSchema(definition.parameters);
+        toolApi.assertSupportedJsonSchema(definition.output.schema);
+        definitions.set(definition.name, definition);
+        return () => definitions.delete(definition.name);
+      },
+    });
+    await ctx.plugin(toolsPlugin).await();
+    const definition = definitions.get(TOOL_NAME);
+    assert.ok(definition);
+    for (const value of [{}, { poll: 1 }, { poll: 200 }]) {
+      assert.equal(toolApi.validateJsonSchemaValue(definition.parameters, value).length, 0);
+    }
+    for (const value of [{ poll: 1.5 }, { poll: '1' }, { poll: 1, extra: true }]) {
+      assert.ok(toolApi.validateJsonSchemaValue(definition.parameters, value).length > 0);
+    }
+    for (const poll of [0, -1, Number.MAX_SAFE_INTEGER + 1]) {
+      await assert.rejects(() => definition.execute({ poll }, { agent: { id: 'child-1' } }), /positive safe integer/);
+    }
+  });
   test('DSH ' + version + ': real JSON Schema subset, registry, Loader and YAML patch', async t => {
     const [cordis, toolApi, pipeline, loaderModule, include, boot] = await Promise.all([
       load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-tools'), load('@deepseek-ai/dsh-tools/pipeline'),

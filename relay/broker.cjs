@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { PRESET_ID } = require('./constants.cjs');
-const { assertDelegatedChild } = require('./identity.cjs');
+const { assertDelegatedChild, isDelegatedChildHeader } = require('./identity.cjs');
 const { selectAgentInputs } = require('./input.cjs');
 const { createWorkerRuntime } = require('./worker-runtime.cjs');
 const { RelayStateStore } = require('./store.cjs');
@@ -73,11 +73,14 @@ class RelayBroker {
       s.turnSeq = Number(snap.turnSeq) || 0;
       s.lastTurnId = snap.lastTurnId || null;
       s.processedIds = new Set(Array.isArray(snap.processedIds) ? snap.processedIds : []);
+      s.cancelledInputIds = new Set(Array.isArray(snap.cancelledInputIds) ? snap.cancelledInputIds : []);
+      s.interruptPending = Boolean(snap.interruptPending);
       s.processedCount = Number(snap.processedCount) || 0;
       s.finalText = snap.finalText || null;
       s.lastResult = snap.result || null;
       s.revision = Number(snap.revision) || 0;
-      s.phase = snap.threadId ? (snap.finalText ? 'completed' : 'idle') : 'idle';
+      s.phase = ['completed', 'aborted', 'failed'].includes(snap.phase)
+        ? snap.phase : (snap.threadId && snap.finalText ? 'completed' : 'idle');
     }
 
     this.attachSessionListeners();
@@ -87,13 +90,19 @@ class RelayBroker {
     if (typeof this.ctx?.on !== 'function') return;
     const onEvent = (session, event) => {
       const id = session?.id === undefined ? undefined : String(session.id);
-      if (!id || !this.sessions.has(id)) return;
+      if (!id) return;
       if (event?.type === 'turn/end' && event?.data?.reason?.kind === 'aborted') {
-        const state = this.sessions.get(id);
-        if (state.phase === 'running' || state.phase === 'uncertain' || state.inflightOp) {
-          void this.abortChild(id, 'DSH turn aborted');
-        }
+        const header = session.header;
+        if (!isDelegatedChildHeader(header, this.presetId) || String(header.id) !== id) return;
+        const state = this.ensureSession(id);
+        state.header = this.sessionHeader(id) || header;
+        const turn = event.data.turn;
+        if (Number.isSafeInteger(turn) && state.cancelledDshTurns.has(turn)) return;
+        void this.abortChild(id, 'DSH turn aborted', {
+          turn, messages: session.deriveMessages?.() || this.lastMessagesFor(state),
+        });
       }
+      if (!this.sessions.has(id)) return;
       if (event?.type === 'turn/end') {
         const state = this.sessions.get(id);
         if (state?.wakeWaiters.size) this.wakeAll(state);
@@ -139,7 +148,7 @@ class RelayBroker {
   }
 
   sessionOf(sessionId) {
-    const sessions = this.ctx?.get?.('sessions') ?? this.ctx?.sessions;
+    const sessions = this.ctx?.get?.('sessions');
     return sessions?.get?.(sessionId) || undefined;
   }
 
@@ -180,6 +189,8 @@ class RelayBroker {
       turnSeq: 0,
       turnsOnThread: 0,
       processedIds: new Set(),
+      cancelledInputIds: new Set(),
+      interruptPending: false,
       processedCount: 0,
       inflightOp: undefined,
       abortRequested: false,
@@ -191,6 +202,8 @@ class RelayBroker {
       turnAbortCtrl: null,
       runtime: null,
       wakeWaiters: new Set(),
+      pendingStepInputs: new Set(),
+      cancelledDshTurns: new Set(),
       revision: 0,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -216,16 +229,16 @@ class RelayBroker {
     state.durableBound = Boolean(state.durableBound || loaded.durableBound);
     state.turnsOnThread = Math.max(state.turnsOnThread || 0, loaded.turnsOnThread || 0);
     if (!state.lastTurnId) state.lastTurnId = loaded.lastTurnId;
-    for (const pid of loaded.processedIds || []) state.processedIds.add(pid);
-    state.processedCount = Math.max(state.processedCount || 0, loaded.processedCount || 0);
+    state.processedIds = new Set(loaded.processedIds || []);
+    for (const pid of loaded.cancelledInputIds || []) state.cancelledInputIds.add(pid);
+    state.interruptPending = Boolean(loaded.interruptPending || state.abortRequested);
+    state.processedCount = loaded.processedCount || 0;
     if (!state.inflightOp && loaded.inflightOp) state.inflightOp = loaded.inflightOp;
     if (loaded.finalText) state.finalText = loaded.finalText;
     if (loaded.lastResult) state.lastResult = loaded.lastResult;
     state.revision = Math.max(state.revision || 0, loaded.revision || 0);
-    if (state.threadId && state.phase === 'idle' && loaded.phase !== 'failed') {
-      // Restored thread binding; active server status checked during step.
-      if (state.phase !== 'completed') state.phase = state.finalText ? 'completed' : 'idle';
-    }
+    // Preserve durable terminal status; active server state is rechecked by step.
+    if (loaded.restored && !state.abortRequested) state.phase = loaded.phase;
     state.loadedFromStore = true;
     // Advance revision past the highest durable revision seen so subsequent
     // appends never regress in revision ordering.
@@ -361,6 +374,68 @@ class RelayBroker {
     for (const id of ids) if (id) state.processedIds.delete(id);
   }
 
+  assertGeneration(state, generation, signal) {
+    if (!this.disposed && !signal?.aborted && !state.abortRequested && state.generation === generation) return;
+    const err = new Error('Codex relay operation was cancelled before completion.');
+    err.name = 'AbortError';
+    throw err;
+  }
+
+  rememberCancelledInputs(state, messages = this.lastMessagesFor(state)) {
+    if (!state.cancelledInputIds) state.cancelledInputIds = new Set();
+    for (const id of state.processedIds) state.cancelledInputIds.add(id);
+    for (const item of selectAgentInputs(messages)) {
+      if (item.id) state.cancelledInputIds.add(item.id);
+    }
+    for (const id of state.inflightOp?.messageIds || []) state.cancelledInputIds.add(id);
+    for (const inputs of state.pendingStepInputs) {
+      for (const item of inputs) if (item.id) state.cancelledInputIds.add(item.id);
+    }
+  }
+
+  saveCancellation(state) {
+    // Capture ids now; later input may arrive while the RPC or child lock waits.
+    const captured = { sessionId: state.sessionId, cancelledInputIds: new Set(state.cancelledInputIds) };
+    let write;
+    try { write = this.store.persistCancelledInputs(captured); }
+    catch (err) { write = Promise.reject(err); }
+    state.cancellationWrite = Promise.resolve(write).catch((err) => {
+      state.cancellationPersistenceError = String(err?.message || err);
+      this.logger?.warn?.(`codex-native-relay: cancellation state could not be persisted: ${state.cancellationPersistenceError}`);
+      return false;
+    });
+    return state.cancellationWrite;
+  }
+
+  dshTurnOf(session) {
+    const events = session?.ownEvents?.();
+    return Array.isArray(events) ? events.findLast((event) => event?.type === 'turn/start')?.data?.turn : undefined;
+  }
+
+  observeCancellation(state, reason, { messages, turn } = {}) {
+    state.abortRequested = true;
+    const session = this.sessionOf(state.sessionId);
+    const observedTurn = turn ?? this.dshTurnOf(session);
+    if (Number.isSafeInteger(observedTurn)) state.cancelledDshTurns.add(observedTurn);
+    this.rememberCancelledInputs(state, messages || session?.deriveMessages?.() || this.lastMessagesFor(state));
+    state.generation += 1;
+    state.cancellationGeneration = state.generation;
+    state.cancellationPersistenceError = undefined;
+    state.interruptPending = true;
+    state.phase = 'uncertain';
+    this.saveCancellation(state);
+    if (state.loadedFromStore && state.threadId) {
+      this.persistDurable(state, { flush: true }).catch((err) => {
+        state.cancellationPersistenceError = String(err?.message || err);
+      });
+    }
+    try { state.turnAbortCtrl?.abort(new Error(reason || 'relay aborted')); } catch {}
+    this.wakeAll(state);
+    if (state.runtime && state.threadId) {
+      try { state.runtime.controller.fireInterruptImmediate(state.threadId, state.activeTurnId || state.inflightOp?.turnId || state.lastTurnId); } catch {}
+    }
+  }
+
   /** processedCount is only an ordering watermark; never advance past gaps. */
   advanceProcessedCount(state, allInputs) {
     let n = 0;
@@ -462,7 +537,7 @@ class RelayBroker {
    * (except the network interrupt itself, which is issued immediately so it is
    * never queued behind a hanging start/steer RPC).
    */
-  async abortChild(sessionId, reason) {
+  async abortChild(sessionId, reason, observed) {
     const id = String(sessionId);
     const state = this.sessions.get(id);
     if (!state) return { interrupted: false, status: 'unknown' };
@@ -472,72 +547,32 @@ class RelayBroker {
     // moment the user asked to stop: if an unconfirmed steer is later found to
     // be undelivered, those pre-stop messages must NOT re-ignite a new turn on
     // their own (only messages arriving AFTER the stop should start work).
-    state.abortRequested = true;
-    state.cancelledInputIds = new Set(state.processedIds);
-    state.generation = (state.generation || 0) + 1;
-    try { state.turnAbortCtrl?.abort(new Error(reason || 'relay aborted')); } catch {}
-    this.wakeAll(state);
+    this.observeCancellation(state, reason, observed);
+    const generation = state.generation;
 
-    const runtime = state.runtime;
-    const tid = state.threadId;
     const turnId = state.activeTurnId || state.inflightOp?.turnId || state.lastTurnId;
-    if (runtime && tid) {
-      try { runtime.controller.fireInterruptImmediate(tid, turnId); } catch {}
-    }
 
     // Finalize state inside the child lock so a concurrent step cannot
     // overwrite 'aborted' back to 'completed' or start a new turn afterwards.
     await this.withChildLock(id, async () => {
-      if (state.inflightOp) {
-        // A submission whose outcome was never confirmed: do not claim idle.
-        state.phase = 'uncertain';
-        this.persistDurable(state).catch(() => {});
-        return;
-      }
-      if (state.phase === 'running' && runtime && tid) {
-        const res = await runtime.controller.interruptExpectedTurn(tid, turnId, null).catch(() => ({ interrupted: false }));
-        const s = runtime.controller.threads?.get?.(tid);
-        const report = runtime.controller.report(tid, turnId);
-        if (report?.status === 'inProgress' || s?.status === 'inProgress') {
-          if (res?.interrupted === false && s?.status === 'inProgress') {
-            state.phase = 'uncertain';
-          } else {
-            state.phase = 'uncertain';
-          }
-        } else {
-          state.phase = 'aborted';
-        }
-      } else if (state.phase === 'running') {
-        state.phase = 'aborted';
-      } else if (state.phase === 'uncertain') {
-        // Re-check whether the server still reports an inProgress turn.
-        if (runtime && tid) {
-          const s = runtime.controller.threads?.get?.(tid);
-          if (s?.status === 'inProgress') state.phase = 'uncertain';
-          else state.phase = 'aborted';
-        }
-      }
-      state.activeTurnId = null;
-      state.turnAbortCtrl = null;
-      if (state.phase === 'aborted') {
-        const out = {
-          status: 'aborted',
-          text: state.finalText || 'Codex turn was interrupted.',
-          threadId: state.threadId || undefined,
-          turnId: state.lastTurnId || undefined,
-        };
-        state.lastResult = out;
-      }
-      await this.persistDurable(state).catch(() => {});
-    }).catch(() => {});
+      await this.hydrateState(state);
+      await this.finishAbortedStep(state, turnId);
+    }).catch((err) => {
+      state.phase = 'uncertain';
+      state.cancellationPersistenceError = String(err?.message || err);
+    });
 
     // The immediate interrupt has been issued and cancelledInputIds records the
     // pre-stop instructions to suppress. Always clear abortRequested here so a
     // child stopped while uncertain (inflightOp) is NOT permanently stuck in
     // aborted state; subsequent step() checks signal.aborted for its own call
     // lifetime and consults cancelledInputIds to avoid re-igniting pre-stop work.
-    state.abortRequested = false;
-    return { interrupted: state.phase === 'aborted', status: state.phase };
+    if (state.generation === generation) state.abortRequested = false;
+    return {
+      interrupted: state.phase === 'aborted' && !state.interruptPending,
+      status: state.phase,
+      ...(state.cancellationPersistenceError ? { persistenceError: state.cancellationPersistenceError } : {}),
+    };
   }
 
   drainBlockingQuestions(sessionId) {
@@ -557,6 +592,7 @@ class RelayBroker {
 
   persistLight(state) {
     // Best-effort lightweight persistence (signature deduped, never blocks caller).
+    if (!state.loadedFromStore) return;
     this.store.persist(state, { lightweight: true }).catch(() => {});
   }
 
@@ -587,6 +623,7 @@ class RelayBroker {
    * state.phase === 'uncertain' when still undecidable, without resending.
    */
   async reconcilePendingState(state, runtime, cwd, signal) {
+    const generation = state.generation;
     if (!state.threadId) {
       // A brand-new thread creation or first turn failed before a threadId was
       // persisted; if an op was recorded with threadId=null, re-check stateDir.
@@ -594,10 +631,12 @@ class RelayBroker {
       return;
     }
     await this.resumeBoundThread(state, runtime, cwd, signal).catch(() => {});
+    this.assertGeneration(state, generation, signal);
 
     if (state.inflightOp) {
       const op = state.inflightOp;
       const res = await reconcileInflightOp(runtime, state.threadId, op, { cwd, signal });
+      this.assertGeneration(state, generation, signal);
       if (res.outcome === 'confirmed') {
         // Adopt confirmed operation.
         this.markIdsProcessed(state, op.messageIds || []);
@@ -639,6 +678,7 @@ class RelayBroker {
     try {
       const latest = await runtime.controller.getServerLatestTurn(state.threadId, 5000)
         || (await listRecentTurns(runtime, state.threadId, 1))[0];
+      this.assertGeneration(state, generation, signal);
       const s = runtime.controller.threads.get(state.threadId);
       const status = latest?.status || s?.status || 'idle';
       if (status === 'inProgress' && (latest?.id || s?.activeTurnId)) {
@@ -650,7 +690,8 @@ class RelayBroker {
         state.phase = 'idle';
       }
       this.persistLight(state);
-    } catch {
+    } catch (err) {
+      this.assertGeneration(state, generation, signal);
       state.phase = 'uncertain';
     }
   }
@@ -667,9 +708,11 @@ class RelayBroker {
   /** Start a fresh Codex turn on the bound thread for pending inputs. */
   async submitNewTurn(state, pending, cwd, signal, exec) {
     const runtime = state.runtime;
+    const generation = state.generation;
     const text = pending.map((p) => p.text).join('\n\n');
     const ids = pending.map((p, i) => p.id || `anon-${i}-${state.processedCount}`);
     const latestTurns = await listRecentTurns(runtime, state.threadId, 1);
+    this.assertGeneration(state, generation, signal);
     const expectedPrevTurnId = latestTurns[0]?.id || state.lastTurnId || undefined;
     const clientId = batchIdOf(ids, 'start');
 
@@ -685,16 +728,27 @@ class RelayBroker {
     };
     this.markIdsProcessed(state, ids);
     state.phase = 'running';
-    await this.persistDurable(state, { flush: true }).catch((err) => {
-      // If durable write fails we still have stateDir + session append fallback;
-      // only abort if both session record and snapshot are unavailable.
-      this.logger?.warn?.(`codex-native-relay: pre-submit persist warning: ${String(err?.message || err)}`);
-    });
-
     state.turnAbortCtrl = new AbortController();
     const turnSignal = signal
       ? AbortSignal.any([signal, state.turnAbortCtrl.signal])
       : state.turnAbortCtrl.signal;
+    try {
+      await this.persistDurable(state, { flush: true });
+    } catch (err) {
+      state.inflightOp = undefined;
+      this.unmarkIds(state, ids.filter((id) => !state.cancelledInputIds.has(id)));
+      state.phase = 'idle';
+      throw err;
+    }
+    try {
+      this.assertGeneration(state, generation, turnSignal);
+    } catch (err) {
+      // The intent was recorded but no RPC was sent. Consume cancelled inputs
+      // without leaving a fictitious uncertain submission to reconcile.
+      this.rememberCancelledInputs(state);
+      state.inflightOp = undefined;
+      throw err;
+    }
 
     let turnId;
     try {
@@ -706,6 +760,7 @@ class RelayBroker {
         timeoutMs: this.rpcTimeoutMs,
       }, { agent: exec?.agent });
     } catch (err) {
+      this.assertGeneration(state, generation, turnSignal);
       const cls = classifyRpcFailure(err, turnSignal, 'start');
       if (cls === 'confirmed-start') {
         turnId = err.turnId;
@@ -729,6 +784,7 @@ class RelayBroker {
       }
       // Ambiguous failure: reconcile immediately before deciding anything.
       const rec = await reconcileInflightOp(runtime, state.threadId, state.inflightOp, { cwd, signal: null });
+      this.assertGeneration(state, generation, turnSignal);
       if (rec.outcome === 'confirmed') {
         turnId = rec.turnId;
         state.inflightOp = undefined;
@@ -756,10 +812,14 @@ class RelayBroker {
       this.store.persist(state).catch(() => {});
       return undefined;
     }
+    this.assertGeneration(state, generation, turnSignal);
 
     // turn/start returned normally; clear write-ahead intent.
     state.inflightOp = undefined;
-    state.cancelledInputIds = undefined;
+    // Old cancellation tombstones stay consumed when new work starts.
+    this.markIdsProcessed(state, state.cancelledInputIds);
+    state.cancelledInputIds.clear();
+    state.cancellationGeneration = undefined;
     state.currentTurnStartedAt = Date.now();
     state.uncertainSince = 0;
     state.turnSeq += 1;
@@ -784,6 +844,7 @@ class RelayBroker {
    */
   async submitSteer(state, pending, targetTurnId, signal) {
     const runtime = state.runtime;
+    const generation = state.generation;
     const text = pending.map((p) => p.text).join('\n\n');
     const ids = pending.map((p, i) => p.id || `anon-steer-${i}-${state.processedCount}`);
     const clientId = batchIdOf(ids, 'steer');
@@ -797,14 +858,29 @@ class RelayBroker {
       startedAt: Date.now(),
     };
     this.markIdsProcessed(state, ids);
-    // Persist pre-steer intent synchronously (snapshot) and session record (async flush).
-    const snapPromise = this.persistDurable(state, { flush: true }).catch((err) => {
-      this.logger?.warn?.(`codex-native-relay: pre-steer persist warning: ${String(err?.message || err)}`);
-    });
+    state.turnAbortCtrl = new AbortController();
+    const turnSignal = signal
+      ? AbortSignal.any([signal, state.turnAbortCtrl.signal])
+      : state.turnAbortCtrl.signal;
+    // Both submission paths require one durable write-ahead copy before RPC.
+    try {
+      await this.persistDurable(state, { flush: true });
+    } catch (err) {
+      state.inflightOp = undefined;
+      this.unmarkIds(state, ids.filter((id) => !state.cancelledInputIds.has(id)));
+      throw err;
+    }
+    try {
+      this.assertGeneration(state, generation, turnSignal);
+    } catch (err) {
+      this.rememberCancelledInputs(state);
+      state.inflightOp = undefined;
+      throw err;
+    }
 
     let steerErr = null;
     try {
-      await runtime.controller.steer(state.threadId, text, signal, {
+      await runtime.controller.steer(state.threadId, text, turnSignal, {
         expectedTurnId: targetTurnId,
         clientUserMessageId: clientId,
         timeoutMs: this.rpcTimeoutMs,
@@ -812,7 +888,7 @@ class RelayBroker {
     } catch (err) {
       steerErr = err;
     }
-    await snapPromise.catch(() => {});
+    this.assertGeneration(state, generation, turnSignal);
 
     if (!steerErr) {
       state.inflightOp = undefined;
@@ -820,7 +896,7 @@ class RelayBroker {
       return { delivered: true };
     }
 
-    const cls = classifyRpcFailure(steerErr, signal, 'steer');
+    const cls = classifyRpcFailure(steerErr, turnSignal, 'steer');
     const conflict = isConflictOrNoActiveError(steerErr);
 
     if (cls === 'rejected') {
@@ -847,6 +923,7 @@ class RelayBroker {
       cwd: state.header?.cwd,
       signal: null,
     });
+    this.assertGeneration(state, generation, turnSignal);
     if (rec.outcome === 'confirmed') {
       state.inflightOp = undefined;
       this.store.persist(state).catch(() => {});
@@ -871,6 +948,17 @@ class RelayBroker {
     const id = String(sessionId || '');
     if (!id) throw new Error('codex_relay_step requires a child session id');
     this.verifyChild(id, exec);
+    const admittedState = this.ensureSession(id);
+    const genAtAdmission = admittedState.generation;
+    const sessionAtAdmission = this.sessionOf(id);
+    const admittedMessages = [...(messages || sessionAtAdmission?.deriveMessages?.() || [])];
+    const admittedInputs = selectAgentInputs(admittedMessages);
+    admittedState.pendingStepInputs.add(admittedInputs);
+    const signalAtAdmission = exec?.signal;
+    const turnAtAdmission = this.dshTurnOf(sessionAtAdmission);
+    const onAbort = () => this.observeCancellation(admittedState, 'relay tool signal aborted', { messages: admittedMessages, turn: turnAtAdmission });
+    signalAtAdmission?.addEventListener('abort', onAbort, { once: true });
+    if (signalAtAdmission?.aborted) onAbort();
 
     return this.withChildLock(id, async () => {
       if (this.disposed) throw new Error('codex-native-relay: broker is disposed');
@@ -891,11 +979,11 @@ class RelayBroker {
       state.lastEffectiveMessages = effectiveMessages;
       const cwd = this.confineCwd(state.header?.cwd);
       const signal = exec?.signal;
-      const genAtEntry = state.generation || 0;
-      const abortedAtEntry = Boolean(signal?.aborted || state.abortRequested);
+      const genAtEntry = genAtAdmission;
 
       try {
         await this.hydrateState(state);
+        this.assertGeneration(state, genAtEntry, signal);
         const runtime = this.ensureRuntime(id);
         runtime.controller.config.sandbox = this.effectiveSandbox(id);
 
@@ -917,14 +1005,29 @@ class RelayBroker {
         }
 
         // Reconcile uncertain phase or write-ahead inflight intent first.
-        if (state.phase === 'uncertain' || state.inflightOp) {
+        if (state.phase === 'uncertain' || state.inflightOp || state.interruptPending) {
           if (!state.uncertainSince) state.uncertainSince = Date.now();
           await this.reconcilePendingState(state, runtime, cwd, null);
+          this.assertGeneration(state, genAtEntry, signal);
+          if (state.interruptPending) {
+            state.pendingInterruptPromise = this.confirmInterruption(state, state.activeTurnId || state.lastTurnId);
+            const confirmation = await state.pendingInterruptPromise;
+            this.assertGeneration(state, genAtEntry, signal);
+            state.interruptPending = !confirmation.stopped;
+            state.phase = confirmation.stopped ? 'aborted' : 'uncertain';
+            if (confirmation.stopped) {
+              state.activeTurnId = null;
+              state.finalText = 'Codex turn was interrupted.';
+              await this.persistDurable(state, { flush: true });
+              this.assertGeneration(state, genAtEntry, signal);
+            }
+          }
           if (state.phase === 'uncertain') {
             if (Date.now() - state.uncertainSince > this.uncertainBudgetMs) {
-              const msg = 'Codex submission could not be confirmed within the reconciliation budget. No duplicate request was sent; send a new instruction to continue on the same thread or inspect Codex.';
+              const msg = state.interruptPending
+                ? 'Codex stop could not be confirmed within the reconciliation budget. No new instructions were sent. Restore connectivity or inspect Codex before retrying stop confirmation.'
+                : 'Codex submission could not be confirmed within the reconciliation budget. No duplicate request was sent. The unconfirmed operation remains recorded; inspect Codex and retry when its delivery can be determined.';
               state.phase = 'failed';
-              state.inflightOp = undefined;
               state.lastResult = { status: 'failed', text: msg };
               this.store.persist(state).catch(() => {});
               return { status: 'failed', text: msg, threadId: state.threadId || undefined, turnId: state.lastTurnId || undefined };
@@ -934,6 +1037,7 @@ class RelayBroker {
           state.uncertainSince = 0;
           if (state.phase === 'running' && state.activeTurnId) {
             await this.waitSlice(state, state.activeTurnId, signal);
+            this.assertGeneration(state, genAtEntry, signal);
             if (signal?.aborted || state.abortRequested) return this.finishAbortedStep(state, state.activeTurnId);
             const report = runtime.controller.report(state.threadId, state.activeTurnId);
             const unsubmitted = this.pendingInputs(state, effectiveMessages).pending;
@@ -953,6 +1057,7 @@ class RelayBroker {
 
         if (state.threadId) {
           await this.resumeBoundThread(state, runtime, cwd, null);
+          this.assertGeneration(state, genAtEntry, signal);
         }
 
         // Unified bounded action loop for one relay step:
@@ -963,6 +1068,7 @@ class RelayBroker {
         let startAttempts = 0;
         let steerRounds = 0;
         for (let iter = 0; iter < 12; iter += 1) {
+          this.assertGeneration(state, genAtEntry, signal);
           if (signal?.aborted || state.abortRequested) {
             return this.finishAbortedStep(state, state.activeTurnId || state.lastTurnId);
           }
@@ -982,6 +1088,7 @@ class RelayBroker {
           }
 
           let activeTurnId = await this.findActiveTurnId(state, runtime, cwd);
+          this.assertGeneration(state, genAtEntry, signal);
 
           if (!activeTurnId) {
             state.activeTurnId = null;
@@ -1017,9 +1124,11 @@ class RelayBroker {
               state.threadId = await runtime.controller.startThread({ cwd }, { agent: exec?.agent });
               state.turnsOnThread = 0;
               this.ensureDurableBound(state);
+              this.assertGeneration(state, genAtEntry, signal);
             }
             startAttempts += 1;
             const turnId = await this.submitNewTurn(state, pendingNow, cwd, signal, exec);
+            this.assertGeneration(state, genAtEntry, signal);
             if (state.phase === 'uncertain') return this.uncertainResult(state);
             if (!turnId) {
               if (signal?.aborted || state.abortRequested) return this.finishAbortedStep(state, state.lastTurnId);
@@ -1027,6 +1136,7 @@ class RelayBroker {
             }
             state.lastTurnId = turnId;
             await this.waitSlice(state, turnId, signal);
+            this.assertGeneration(state, genAtEntry, signal);
             if (signal?.aborted || state.abortRequested) return this.finishAbortedStep(state, turnId);
             const report = runtime.controller.report(state.threadId, turnId);
             if (report.status === 'inProgress' || report.status === 'waitingForInput') {
@@ -1066,10 +1176,12 @@ class RelayBroker {
               // Too many rapid turn completions during steering in one tool call;
               // hand control back to DSH loop so inbox is admitted cleanly.
               await this.waitSlice(state, activeTurnId, signal);
+              this.assertGeneration(state, genAtEntry, signal);
               return this.finishStepSnapshot(state, runtime.controller.report(state.threadId, activeTurnId), signal);
             }
             steerRounds += 1;
             const sr = await this.submitSteer(state, pendingNow, activeTurnId, signal);
+            this.assertGeneration(state, genAtEntry, signal);
             if (sr.cancelled || signal?.aborted || state.abortRequested) {
               return this.finishAbortedStep(state, activeTurnId);
             }
@@ -1082,6 +1194,7 @@ class RelayBroker {
           }
 
           await this.waitSlice(state, activeTurnId, signal);
+          this.assertGeneration(state, genAtEntry, signal);
           if (signal?.aborted || state.abortRequested) {
             return this.finishAbortedStep(state, activeTurnId);
           }
@@ -1109,7 +1222,7 @@ class RelayBroker {
         // or an abort was explicitly requested on this generation. A stale
         // state.phase==='aborted' from a PREVIOUS turn must never mask a genuine
         // submission error for new post-stop instructions.
-        if (signal?.aborted || state.abortRequested || (err?.name === 'AbortError' && state.phase === 'aborted')) {
+        if (this.disposed || state.generation !== genAtEntry || signal?.aborted || state.abortRequested || (err?.name === 'AbortError' && state.phase === 'aborted')) {
           return this.finishAbortedStep(state, state.lastTurnId);
         }
         if (state.phase !== 'uncertain') {
@@ -1119,6 +1232,9 @@ class RelayBroker {
         }
         throw err;
       }
+    }).finally(() => {
+      signalAtAdmission?.removeEventListener('abort', onAbort);
+      admittedState.pendingStepInputs.delete(admittedInputs);
     });
   }
 
@@ -1137,12 +1253,12 @@ class RelayBroker {
   }
 
   idleSnapshot(state, cwd) {
-    const text = state.phase === 'aborted' && !state.finalText
+    const text = state.phase === 'aborted'
       ? 'Codex turn was interrupted.'
       : (state.finalText || cleanFinalText(state.lastResult || {}));
     const status = state.phase === 'failed'
       ? 'failed'
-      : (state.phase === 'aborted' && !state.finalText ? 'aborted' : 'completed');
+      : (state.phase === 'aborted' ? 'aborted' : 'completed');
     const out = {
       status,
       text,
@@ -1156,53 +1272,122 @@ class RelayBroker {
     return out;
   }
 
-  finishAbortedStep(state, turnId) {
-    // Remember currently-processed ids as cancelled on abort-triggered paths so
-    // they are never treated as fresh work on subsequent polls.
-    if (!state.cancelledInputIds) state.cancelledInputIds = new Set();
-    for (const id of state.processedIds) state.cancelledInputIds.add(id);
-    try {
-      const controller = state.runtime?.controller;
-      const tid = state.threadId;
-      const targetTurn = turnId || state.activeTurnId || state.lastTurnId;
-      const promises = [];
-      if (controller && tid) {
-        if (targetTurn) {
-          const p1 = controller.fireInterruptImmediate(tid, targetTurn);
-          if (p1 && typeof p1.catch === 'function') promises.push(p1.catch(() => {}));
-          const p2 = controller.interruptExpectedTurn(tid, targetTurn, null);
-          if (p2 && typeof p2.catch === 'function') promises.push(p2.catch(() => {}));
-        }
-        // Always follow with interruptNow: it queries the server for the current
-        // active turn id when local bookkeeping missed a turn that started right
-        // before cancellation (prevents orphaned turns on lost turn/start reply).
-        if (typeof controller.interruptNow === 'function') {
-          const p3 = controller.interruptNow(tid, null);
-          if (p3 && typeof p3.catch === 'function') promises.push(p3.catch(() => {}));
-        }
+  async confirmInterruption(state, turnId) {
+    const runtime = state.runtime;
+    const tid = state.threadId;
+    const local = runtime?.controller?.threads?.get?.(tid);
+    const targetTurn = local?.activeTurnId
+      || (local?.status === 'inProgress' ? local.turnId : null)
+      || turnId || state.activeTurnId || state.lastTurnId;
+    if (!tid || (!targetTurn && !state.inflightOp && !state.turnsOnThread)) return { stopped: true };
+    if (typeof runtime?.client?.call !== 'function') return { stopped: false, error: 'Codex state cannot be queried to confirm stopping.' };
+
+    // An interrupt acknowledgement is only a request receipt. Read authoritative
+    // server state afterwards instead of trusting the controller's local status.
+    const budget = Math.max(1, Math.min(6000, this.rpcTimeoutMs));
+    const generation = state.generation;
+    let active = true;
+    const current = () => active && state.generation === generation && state.interruptPending;
+    let timer;
+    const run = async () => {
+      const call = (method, params) => runtime.client.call(method, params, budget, null);
+      if (targetTurn) {
+        try { await call('turn/interrupt', { threadId: tid, turnId: targetTurn }); } catch {}
       }
-      state.pendingInterruptPromise = Promise.all(promises).catch(() => {});
-    } catch {
-      state.pendingInterruptPromise = Promise.resolve();
+      if (!current()) return { stopped: false };
+      let result = await call('thread/turns/list', { threadId: tid, limit: 1, sortDirection: 'desc', itemsView: 'full' });
+      if (!current()) return { stopped: false };
+      if (!Array.isArray(result?.data)) return { stopped: false };
+      let latest = result.data[0];
+      if (latest?.status === 'inProgress' && latest.id !== targetTurn) {
+        try { await call('turn/interrupt', { threadId: tid, turnId: latest.id }); } catch {}
+        if (!current()) return { stopped: false };
+        result = await call('thread/turns/list', { threadId: tid, limit: 1, sortDirection: 'desc', itemsView: 'full' });
+        if (!current()) return { stopped: false };
+        if (!Array.isArray(result?.data)) return { stopped: false };
+        latest = result.data[0];
+      }
+      const terminal = latest && ['completed', 'failed', 'interrupted', 'aborted', 'error'].includes(latest.status);
+      return { stopped: Boolean(terminal && !state.inflightOp), latest };
+    };
+    const outcome = await Promise.race([
+      run().catch((err) => ({ stopped: false, error: String(err?.message || err) })),
+      new Promise((resolve) => { timer = setTimeout(() => resolve({ stopped: false, error: 'Codex stop confirmation timed out.' }), budget); }),
+    ]);
+    active = false;
+    clearTimeout(timer);
+    if (outcome.stopped && local && outcome.latest) {
+      local.status = outcome.latest.status;
+      local.activeTurnId = null;
+      local.turnId = outcome.latest.id;
+      if (local.lastTurnStatuses) local.lastTurnStatuses[outcome.latest.id] = outcome.latest.status;
     }
-    state.phase = 'aborted';
-    state.activeTurnId = null;
+    return outcome;
+  }
+
+  async finishAbortedStep(state, turnId) {
+    const generation = state.generation;
+    if (state.phase === 'aborted' && !state.interruptPending && !state.inflightOp
+      && state.cancellationGeneration === generation) {
+      return {
+        status: 'aborted',
+        text: state.finalText || 'Codex turn was interrupted.',
+        threadId: state.threadId || undefined,
+        turnId: turnId || state.lastTurnId || undefined,
+        ...(state.cancellationPersistenceError ? { persistenceError: state.cancellationPersistenceError } : {}),
+      };
+    }
+    if (state.cancellationGeneration !== state.generation) {
+      this.rememberCancelledInputs(state);
+      state.cancellationGeneration = state.generation;
+    }
+    state.interruptPending = true;
+    state.phase = 'uncertain';
+    const persistCancellation = async () => {
+      await this.saveCancellation(state);
+      if (!state.threadId) return;
+      try {
+        await this.persistDurable(state, { flush: true });
+      } catch (err) {
+        state.cancellationPersistenceError = String(err?.message || err);
+        this.logger?.warn?.(`codex-native-relay: cancellation state could not be persisted: ${state.cancellationPersistenceError}`);
+      }
+    };
+    // Save the cancellation tombstones before awaiting any stop confirmation,
+    // so a host crash while the server is unreachable cannot revive old input.
+    await persistCancellation();
+    if (state.generation !== generation) return this.uncertainResult(state);
+    state.pendingInterruptPromise = this.confirmInterruption(state, turnId);
+    const confirmation = await state.pendingInterruptPromise;
+    if (state.generation !== generation) return this.uncertainResult(state);
+    state.interruptPending = !confirmation.stopped;
+    state.phase = confirmation.stopped ? 'aborted' : 'uncertain';
+    if (confirmation.stopped) {
+      state.activeTurnId = null;
+      state.finalText = 'Codex turn was interrupted.';
+    }
     state.abortRequested = false;
+    state.turnAbortCtrl = null;
     const out = {
-      status: 'aborted',
-      text: state.finalText || 'Codex turn was interrupted.',
+      status: state.phase,
+      text: confirmation.stopped
+        ? 'Codex turn was interrupted.'
+        : 'Codex stop has not been confirmed. No new instructions will be sent until the worker is confirmed stopped.',
       threadId: state.threadId || undefined,
       turnId: turnId || state.lastTurnId || undefined,
+      ...(state.cancellationPersistenceError ? { persistenceError: state.cancellationPersistenceError } : {}),
     };
     state.lastResult = out;
-    this.store.persist(state).catch(() => {});
+    await persistCancellation();
     return out;
   }
 
   uncertainResult(state) {
     const out = {
       status: 'uncertain',
-      text: 'Previous Codex submission could not be confirmed and was not retried blindly; retry the relay step to re-check server state.',
+      text: state.interruptPending
+        ? 'Codex stop has not been confirmed; new instructions are held until its stopped state can be verified.'
+        : 'Previous Codex submission could not be confirmed and was not retried blindly; retry the relay step to re-check server state.',
       threadId: state.threadId || undefined,
       turnId: state.lastTurnId || undefined,
     };
@@ -1294,6 +1479,8 @@ class RelayBroker {
       turnSeq: state.turnSeq,
       turnsOnThread: state.turnsOnThread || 0,
       processedIds: [...state.processedIds].slice(-2000),
+      cancelledInputIds: [...state.cancelledInputIds],
+      interruptPending: Boolean(state.interruptPending),
       processedCount: state.processedCount,
       inflightOp: state.inflightOp,
       finalText: state.finalText || undefined,

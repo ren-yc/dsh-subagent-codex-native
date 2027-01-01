@@ -44,6 +44,12 @@ function formatToolResultForAdapter(value) {
   return JSON.stringify(value || {});
 }
 
+function assertRelayRoute(route, expected) {
+  if (route?.provider !== expected.provider || route?.model !== expected.model) {
+    throw new Error(`codex-native-relay: unsupported model route "${String(route?.provider)}/${String(route?.model)}"; relay child sessions do not support model switching. Restore "${expected.provider}/${expected.model}" in this child's model selector before continuing.`);
+  }
+}
+
 function buildFinalText(result) {
   if (result && typeof result.text === 'string' && result.text.length) {
     return result.text;
@@ -103,9 +109,7 @@ class RelayLlmAdapter {
 
   async resolveModel(provider, model, signal) {
     if (signal?.aborted) throw abortError(signal);
-    if (model !== this.model) {
-      throw new Error(`codex-native-relay: unsupported model "${model}" (expected "${this.model}"); relay child sessions are bound to a fixed local Codex worker route and do not support model switching`);
-    }
+    assertRelayRoute({ provider, model }, this);
     return {
       provider,
       id: model,
@@ -200,7 +204,7 @@ class RelayLlmAdapter {
 
     const sessionId = options?.sessionId === undefined ? undefined : String(options.sessionId);
     if (!sessionId) throw new Error('codex-native-relay: a child session id is required');
-    if (options?.provider !== this.provider) throw new Error(`codex-native-relay: unexpected provider route "${String(options?.provider)}"`);
+    assertRelayRoute(options, this);
 
     const messages = Array.isArray(options.messages) ? options.messages : [];
     const toolNames = Array.isArray(options.tools) ? options.tools.map((tool) => tool?.name).filter(Boolean) : [];
@@ -266,4 +270,4 @@ class RelayLlmAdapter {
   }
 }
 
-module.exports = { RelayLlmAdapter, contentText, lastUserText, formatToolResultForAdapter };
+module.exports = { RelayLlmAdapter, assertRelayRoute, contentText, lastUserText, formatToolResultForAdapter };

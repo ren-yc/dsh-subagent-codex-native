@@ -10,7 +10,8 @@ const {
   TOOL_NAME,
 } = require('./constants.cjs');
 const { RelayBroker } = require('./broker.cjs');
-const { RelayLlmAdapter } = require('./adapter.cjs');
+const { RelayLlmAdapter, assertRelayRoute } = require('./adapter.cjs');
+const { isDelegatedChildHeader } = require('./identity.cjs');
 const { mountRelaySubagentTool } = require('./mount-tool.cjs');
 
 function nonEmptyString(value) {
@@ -106,6 +107,17 @@ function applyRelayHost(ctx, config, options = {}) {
   const broker = new RelayBroker({ config, baseConfig: config, deps, logger, ctx, shareAux });
   ctx.provide(SERVICE_NAME, broker);
   ctx.effect(() => () => broker.dispose(), 'codex-native-relay.broker');
+  ctx.on('llm/stream', (request, next) => {
+    const sessionId = request?.sessionId === undefined ? undefined : String(request.sessionId);
+    const header = sessionId === undefined ? undefined : broker.sessionHeader(sessionId);
+    if (!isDelegatedChildHeader(header, relay.preset)
+      || (header.id !== undefined && String(header.id) !== sessionId)) return next();
+    if (request.purpose === 'compaction') {
+      throw new Error('codex-native-relay: DSH compaction is not supported for relay child sessions. Continue the existing Codex thread without running /compact; Codex manages its own conversation history.');
+    }
+    assertRelayRoute(request, relay);
+    return next();
+  }, { prepend: true });
 
   const runtimes = new Set();
   const originalEnsure = broker.ensureRuntime.bind(broker);

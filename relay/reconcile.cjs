@@ -12,9 +12,9 @@ function classifyRpcFailure(err, signal, kind) {
   // Numeric JSON-RPC error codes (-32600, -32601, -32602, -32000...) come from an
   // explicit server error response, which never enqueues the turn or steer.
   if (typeof err?.code === 'number') return 'rejected';
+  if (kind === 'start' && err?.turnStartedByThisCall) return 'confirmed-start';
   if (kind === 'steer' && err?.steerRpcSent !== true) return 'rejected';
   if (kind === 'start' && err?.turnRpcSent !== true) return 'rejected';
-  if (err?.turnStartedByThisCall) return 'confirmed-start';
   if (signal?.aborted || err?.name === 'AbortError') return 'ambiguous';
   const msg = String(err?.message || err || '');
   if (/timed out|exited|stdin closed|ECONNRESET|EPIPE|socket|aborted|cancelled/i.test(msg)) return 'ambiguous';
@@ -29,15 +29,6 @@ function isConflictOrNoActiveError(err) {
 function batchIdOf(ids, kind) {
   const h = createHash('sha256').update(JSON.stringify(ids)).digest('hex').slice(0, 24);
   return `cnr-${kind}-${h}`;
-}
-
-function itemText(item) {
-  if (!item || item.type !== 'userMessage' || !Array.isArray(item.content)) return '';
-  return item.content
-    .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
-    .map((c) => c.text)
-    .join('\n')
-    .trim();
 }
 
 function turnUserItems(turn) {
@@ -56,48 +47,35 @@ function findByClientId(turns, clientId) {
   return null;
 }
 
-function findByText(turns, text, turnId) {
-  const want = String(text || '').trim();
-  if (!want) return null;
-  for (const turn of turns) {
-    if (turnId && turn.id !== turnId) continue;
-    for (const item of turnUserItems(turn)) {
-      if (itemText(item) === want) return { turn, item };
-    }
-  }
-  return null;
-}
-
 /**
- * Query recent turns from app-server (requiring itemsView=full so steered items
- * are included). Tries direct client.call with itemsView=full and falls back to
- * controller.getServerLatestTurn / thread/turns/list without itemsView for
- * fixtures that do not understand the parameter.
+ * Preserve the evidence source when querying recent turns. Only a successful
+ * itemsView=full response can prove an input absent; summary and local histories
+ * can confirm an exact observed clientId but cannot justify a compensating send.
  */
-async function listRecentTurns(runtime, threadId, limit = 20) {
+async function queryRecentTurns(runtime, threadId, limit = 20) {
   const { controller, client } = runtime;
   const call = (params) => client.call('thread/turns/list', params, 6000, null);
   const mergeWithLocal = (turns) => mergeLocalControllerItems(controller, threadId, turns);
   try {
     const r = await call({ threadId, limit, sortDirection: 'desc', itemsView: 'full' });
-    if (Array.isArray(r?.data)) return mergeWithLocal(r.data);
-  } catch (err) {
-    const msg = String(err?.message || err);
-    if (/not materialized yet|no rollout found/i.test(msg)) {
-      // Even before rollout materializes, local events may have observed items.
-      const local = mergeWithLocal([]);
-      return local;
+    if (Array.isArray(r?.data)) {
+      const authoritative = r.data.every((turn) => turn && typeof turn.id === 'string' && Array.isArray(turn.items));
+      return { turns: mergeWithLocal(r.data), authoritative, serverTurns: authoritative ? r.data : [] };
     }
-  }
+  } catch {}
   try {
     const r = await call({ threadId, limit, sortDirection: 'desc' });
-    if (Array.isArray(r?.data) && r.data.length) return mergeWithLocal(r.data);
+    if (Array.isArray(r?.data)) return { turns: mergeWithLocal(r.data), authoritative: false, serverTurns: [] };
   } catch {}
   try {
     const latest = await controller.getServerLatestTurn(threadId, 5000);
-    if (latest) return mergeWithLocal([latest]);
+    if (latest) return { turns: mergeWithLocal([latest]), authoritative: false, serverTurns: [] };
   } catch {}
-  return mergeWithLocal([]);
+  return { turns: mergeWithLocal([]), authoritative: false, serverTurns: [] };
+}
+
+async function listRecentTurns(runtime, threadId, limit = 20) {
+  return (await queryRecentTurns(runtime, threadId, limit)).turns;
 }
 
 function mergeLocalControllerItems(controller, threadId, turns) {
@@ -148,96 +126,47 @@ async function reconcileInflightOp(runtime, threadId, op, { cwd, signal } = {}) 
     return { outcome: 'uncertain', reason: `thread/resume failed during reconciliation: ${String(err?.message || err)}` };
   }
 
-  let turns = await listRecentTurns(runtime, threadId, 20);
-  const byClient = findByClientId(turns, op.clientId);
+  let evidence = await queryRecentTurns(runtime, threadId, 20);
+  const byClient = findByClientId(evidence.turns, op.clientId);
   if (byClient) return { outcome: 'confirmed', turnId: byClient.turn.id, via: 'clientId' };
 
-  // Fallback for servers that omit clientId on items: match exact batch text on
-  // a turn that is still active (for steer) or the newest turn newer than our
-  // pre-submit turnId (for start).
+  const terminal = (turn) => ['completed', 'interrupted', 'failed'].includes(turn?.status);
+  const undeliveredSteer = (history) => {
+    if (!history.authoritative || !explicitExpectedTurnId || !op.clientId) return null;
+    const target = history.serverTurns.find((turn) => turn.id === explicitExpectedTurnId);
+    if (!terminal(target)) return null;
+    // Missing client ids may reflect an older/incomplete server view. Exact
+    // text cannot distinguish this submission from an earlier identical one.
+    if (turnUserItems(target).some((item) => typeof item.clientId !== 'string' || !item.clientId)) return null;
+    return { outcome: 'not_submitted', reason: `target turn ${target.id} is ${target.status} and its full history lacks our clientId` };
+  };
+
   if (op.kind === 'steer') {
-    if (explicitExpectedTurnId) {
-      const inExpected = findByText(turns, op.text, explicitExpectedTurnId);
-      if (inExpected) {
-        // If the expected turn is STILL inProgress, only text match would be
-        // ambiguous with an earlier identical steer; re-check clientId or defer.
-        const targetTurn = turns.find((t) => t.id === explicitExpectedTurnId);
-        if (targetTurn?.status !== 'inProgress') return { outcome: 'confirmed', turnId: targetTurn?.id || explicitExpectedTurnId, via: 'text-terminal-turn' };
-        return { outcome: 'uncertain', reason: 'steer not visible yet while target turn still runs' };
-      }
-    }
-    // Check server latest turn state to know whether target turn ended (steer could not have landed on a new turn).
-    let latest = turns[0];
-    if (!latest) {
-      try {
-        latest = await controller.getServerLatestTurn(threadId, 4000);
-        if (latest && (!turns.length || turns[0].id !== latest.id)) turns = [latest, ...turns];
-      } catch {}
-    }
-    const latestStatus = latest?.status;
-    if (explicitExpectedTurnId && latest && latest.id !== explicitExpectedTurnId) {
-      // Target turn already ended and no newer turn contains our clientId/text:
-      // our steer did not start a new turn (steer never starts turns). It was NOT delivered.
-      return { outcome: 'not_submitted', reason: `target turn ${explicitExpectedTurnId} ended without our steer (latest ${latest.id} ${latestStatus})` };
-    }
-    if (explicitExpectedTurnId && latest && latest.id === explicitExpectedTurnId && latestStatus && latestStatus !== 'inProgress') {
-      // Expected turn already terminal and no matching item in its full history:
-      // steer cannot succeed after turn completion.
-      return { outcome: 'not_submitted', reason: `target turn ${explicitExpectedTurnId} is ${latestStatus} and does not contain our message` };
-    }
+    const absent = undeliveredSteer(evidence);
+    if (absent) return absent;
     // Target turn still running (or unknown latest) and clientId not found after
     // initial check: poll briefly in case item persistence lagged the RPC response.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       await new Promise((r) => setTimeout(r, 150));
-      const again = await listRecentTurns(runtime, threadId, 20);
-      const hit = findByClientId(again, op.clientId);
+      evidence = await queryRecentTurns(runtime, threadId, 20);
+      const hit = findByClientId(evidence.turns, op.clientId);
       if (hit) return { outcome: 'confirmed', turnId: hit.turn.id, via: 'clientId-retry' };
-      if (explicitExpectedTurnId) {
-        const t = again.find((x) => x.id === explicitExpectedTurnId);
-        if (t && t.status !== 'inProgress') {
-          return { outcome: 'not_submitted', reason: `target turn became ${t.status} without our message` };
-        }
-      }
-      turns = again;
+      const absentAfterRetry = undeliveredSteer(evidence);
+      if (absentAfterRetry) return absentAfterRetry;
     }
     return { outcome: 'uncertain', reason: 'steer outcome still unknown after bounded polling' };
   }
 
-  // kind === 'start'
-  // A brand-new thread that never materialized a rollout cannot have accepted our
-  // turn/start (turn/start writes the rollout before returning).
-  if (!turns.length) {
-    // Verify via server latest turn helper (covers mocks without thread/turns/list).
-    try {
-      const latest = await controller.getServerLatestTurn(threadId, 4000);
-      if (!latest) return { outcome: 'not_submitted', reason: 'no turns exist on thread after uncertain start' };
-      turns = [latest];
-    } catch {
-      return { outcome: 'not_submitted', reason: 'thread has no turns after uncertain start' };
-    }
+  if (!evidence.authoritative || !op.clientId) {
+    return { outcome: 'uncertain', reason: 'no authoritative full history is available to rule out turn/start delivery' };
   }
   const expectedPrev = op.expectedPrevTurnId || null;
-  const matchingNewer = expectedPrev
-    ? turns.filter((t) => t.id !== expectedPrev)
-    : turns;
-  for (const t of matchingNewer) {
-    const hit = findByClientId([t], op.clientId);
-    if (hit) return { outcome: 'confirmed', turnId: hit.turn.id, via: 'clientId' };
+  const newest = evidence.serverTurns[0];
+  if (!newest && !expectedPrev) {
+    return { outcome: 'not_submitted', reason: 'authoritative full history confirms no turns exist on the new thread' };
   }
-  // Text fallback on the newest turn if it differs from pre-start turn id:
-  const newest = matchingNewer[0];
-  if (newest) {
-    const byTxt = findByText([newest], op.text);
-    if (byTxt) return { outcome: 'confirmed', turnId: newest.id, via: 'text-latest-turn' };
-    if (expectedPrev && newest.id === expectedPrev && newest.status !== 'inProgress') {
-      return { outcome: 'not_submitted', reason: `latest turn is still pre-start turn ${expectedPrev} (${newest.status})` };
-    }
-    if (expectedPrev && newest.id === expectedPrev && newest.status === 'inProgress') {
-      // Pre-start turn is still running and lacks our clientId/text. Either our
-      // start never ran (server busy would have rejected with JSON-RPC error) or
-      // it is about to start behind the active turn. Do NOT blindly resend.
-      return { outcome: 'uncertain', reason: 'pre-start turn still active and new turn not yet observed' };
-    }
+  if (expectedPrev && newest?.id === expectedPrev && terminal(newest)) {
+    return { outcome: 'not_submitted', reason: `latest turn is still pre-start turn ${expectedPrev} (${newest.status})` };
   }
   return { outcome: 'uncertain', reason: 'could not confirm or rule out turn/start delivery' };
 }
@@ -247,7 +176,6 @@ module.exports = {
   isConflictOrNoActiveError,
   batchIdOf,
   findByClientId,
-  findByText,
   listRecentTurns,
   reconcileInflightOp,
 };

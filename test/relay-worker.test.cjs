@@ -82,6 +82,12 @@ function withCodexHome(t, f) {
   t.after(() => { process.env.CODEX_HOME = oldCodexHome; });
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 test('broker drives a real stdio app-server child thread to completion and repeats on the same thread', async (t) => {
   const f = fixture();
   const oldCodexHome = process.env.CODEX_HOME;
@@ -867,4 +873,541 @@ test('abort during an unconfirmed steer never re-ignites pre-stop undelivered wo
   assert.equal(startsFinal.length, 2, 'exactly one new turn started for the post-stop message');
   assert.match(startsFinal[1].params.input[0].text, /POST_STOP_FRESH_INSTRUCTION/);
   assert.doesNotMatch(startsFinal[1].params.input[0].text, /PRE_STOP_STEER_THAT_MUST_NOT_RESTART/);
+});
+
+test('Stop while a submission is waiting for durable intent prevents both start and steer RPCs', async (t) => {
+  for (const kind of ['start', 'steer']) {
+    const f = fixture();
+    withCodexHome(t, f);
+    const id = `relay-stop-durable-${kind}`;
+    const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+    t.after(() => broker.dispose());
+    const msgs = [userMsg('gate-original', JSON.stringify({ mode: 'hold' }))];
+    if (kind === 'steer') {
+      await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+      msgs.push(userMsg('gate-followup', 'CANCELLED_BEFORE_STEER_RPC'));
+    }
+
+    const entered = deferred();
+    const release = deferred();
+    const persist = broker.persistDurable.bind(broker);
+    let intercepted = false;
+    broker.persistDurable = async (state, options) => {
+      await persist(state, options);
+      if (!intercepted && state.inflightOp?.kind === kind) {
+        intercepted = true;
+        entered.resolve();
+        await release.promise;
+      }
+    };
+    const running = broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+    await entered.promise;
+    const stopping = broker.abortChild(id, 'Stop during durable intent');
+    release.resolve();
+    const result = await running;
+    await stopping;
+    assert.equal(result.status, 'aborted', kind);
+    assert.equal(broker.getState(id).inflightOp, undefined, 'unsent operation needs no reconciliation');
+    const method = kind === 'start' ? 'turn/start' : 'turn/steer';
+    assert.equal(readTranscript(f).filter((m) => m.method === method).length, 0, `${kind} RPC must not cross the cancellation fence`);
+    const after = await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+    assert.equal(after.status, 'aborted', 'pre-stop instructions stay consumed');
+    broker.dispose();
+  }
+});
+
+test('a failed durable intent blocks start and steer RPCs and leaves the instruction retryable', async (t) => {
+  for (const kind of ['start', 'steer']) {
+    const f = fixture();
+    withCodexHome(t, f);
+    const id = `relay-no-durable-${kind}`;
+    const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+    t.after(() => broker.dispose());
+    const msgs = [userMsg('durable-original', kind === 'steer' ? JSON.stringify({ mode: 'hold' }) : 'RUN_ONLY_AFTER_DURABILITY')];
+    if (kind === 'steer') {
+      await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+      msgs.push(userMsg('durable-followup', 'STEER_ONLY_AFTER_DURABILITY'));
+    }
+    const persist = broker.persistDurable.bind(broker);
+    broker.persistDurable = async (state, options) => {
+      if (state.inflightOp?.kind === kind) throw new Error('both durable targets unavailable');
+      return persist(state, options);
+    };
+    await assert.rejects(
+      () => broker.step({ sessionId: id, messages: msgs, exec: execOf(id) }),
+      /both durable targets unavailable/,
+    );
+    const method = kind === 'start' ? 'turn/start' : 'turn/steer';
+    assert.equal(readTranscript(f).filter((m) => m.method === method).length, 0);
+    assert.equal(broker.getState(id).inflightOp, undefined);
+    assert.equal(broker.getState(id).processedIds.has(msgs.at(-1).id), false);
+
+    broker.persistDurable = persist;
+    const completed = await driveUntilSettled(broker, id, msgs);
+    assert.equal(completed.status, 'completed');
+    assert.equal(readTranscript(f).filter((m) => m.method === method).length, 1, 'retry sends exactly once after durability is restored');
+    broker.dispose();
+  }
+});
+
+test('late successful turn start cannot overwrite cancellation or duplicate the cancelled instruction', async (t) => {
+  const f = fixture();
+  withCodexHome(t, f);
+  const id = 'relay-late-start-fence';
+  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+  t.after(() => broker.dispose());
+  const runtime = broker.ensureRuntime(id);
+  const start = runtime.controller.startTurnForThread.bind(runtime.controller);
+  const entered = deferred();
+  const release = deferred();
+  runtime.controller.startTurnForThread = async (...args) => {
+    const turnId = await start(...args);
+    entered.resolve(turnId);
+    await release.promise;
+    return turnId;
+  };
+  const msgs = [userMsg('late-before-stop', JSON.stringify({ mode: 'hold' }))];
+  const running = broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+  await entered.promise;
+  const stopping = broker.abortChild(id, 'Stop before start reply adopted');
+  release.resolve();
+  const result = await running;
+  await stopping;
+  assert.equal(result.status, 'uncertain', 'a late start still needs delivery reconciliation before stopping can be confirmed');
+  assert.ok(['aborted', 'uncertain'].includes(broker.getState(id).phase));
+  runtime.controller.startTurnForThread = start;
+  const threadId = broker.getState(id).threadId;
+  msgs.push(userMsg('late-after-stop', 'FRESH_AFTER_LATE_START'));
+  const continued = await driveUntilSettled(broker, id, msgs);
+  assert.equal(continued.status, 'completed');
+  assert.equal(continued.threadId, threadId);
+  const starts = readTranscript(f).filter((m) => m.method === 'turn/start');
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].params.input[0].text, 'FRESH_AFTER_LATE_START');
+});
+
+test('reconciliation budget failure retains its inflight operation across recovery and blocks fresh submissions', async (t) => {
+  const f = fixture();
+  withCodexHome(t, f);
+  const id = 'relay-budget-retains-intent';
+  const header = makeHeader(id, f.cwd);
+  const stateDir = path.join(f.root, 'state');
+  const broker = setupBroker(f, header, stateDir, { rpcTimeoutMs: 200, uncertainBudgetMs: 1000 });
+  t.after(() => broker.dispose());
+  const msgs = [userMsg('budget-first', JSON.stringify({ mode: 'hold' }))];
+  await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+  writeControl(f, { steerBehavior: 'hang_no_delivery' });
+  msgs.push(userMsg('budget-unknown', 'PENDING_UNCONFIRMED_DELIVERY'));
+  const uncertain = await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+  assert.equal(uncertain.status, 'uncertain');
+  const opId = broker.getState(id).inflightOp.clientId;
+  broker.getState(id).uncertainSince = Date.now() - 2000;
+  const failed = await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+  assert.equal(failed.status, 'failed');
+  assert.equal(broker.getState(id).inflightOp.clientId, opId);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, `${id}.json`), 'utf8')).inflightOp.clientId, opId);
+
+  // A second broker stands in for a fresh host reading the same pending intent.
+  const recovered = setupBroker(f, header, stateDir, { rpcTimeoutMs: 200, uncertainBudgetMs: 1000 });
+  t.after(() => recovered.dispose());
+  const recoveredRuntime = recovered.ensureRuntime(id);
+  const call = recoveredRuntime.client.call.bind(recoveredRuntime.client);
+  recoveredRuntime.client.call = (method, ...args) => method === 'thread/turns/list'
+    ? Promise.reject(new Error('authoritative history temporarily unavailable after recovery'))
+    : call(method, ...args);
+  msgs.push(userMsg('budget-new', 'FRESH_INPUT_MUST_WAIT_FOR_RECONCILIATION'));
+  const retry = await recovered.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+  assert.equal(retry.status, 'uncertain');
+  const transcript = readTranscript(f);
+  assert.equal(transcript.filter((m) => m.method === 'turn/start').length, 1);
+  assert.equal(transcript.filter((m) => m.method === 'turn/steer').length, 1);
+});
+
+test('cancelled uncertain input stays consumed after cold recovery while fresh input continues the same thread', async (t) => {
+  const f = fixture();
+  withCodexHome(t, f);
+  const id = 'relay-cold-stop-tombstone';
+  const header = makeHeader(id, f.cwd);
+  const stateDir = path.join(f.root, 'state');
+  const broker = setupBroker(f, header, stateDir, { rpcTimeoutMs: 200 });
+  t.after(() => broker.dispose());
+  const msgs = [userMsg('cold-stop-first', JSON.stringify({ mode: 'hold' }))];
+  const first = await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+  writeControl(f, { steerBehavior: 'hang_no_delivery' });
+  msgs.push(userMsg('cold-stop-pending', 'CANCELLED_BEFORE_RESTART'));
+  assert.equal((await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) })).status, 'uncertain');
+  await broker.abortChild(id, 'Stop before host restart');
+  // Ensure the mock server's interrupt acknowledgement is durable before restart.
+  await broker.getState(id).runtime.controller.interruptExpectedTurn(first.threadId, broker.getState(id).lastTurnId, null);
+  broker.dispose();
+  writeControl(f, {});
+
+  const recovered = setupBroker(f, header, stateDir, { rpcTimeoutMs: 200 });
+  t.after(() => recovered.dispose());
+  await recovered.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+  assert.equal(readTranscript(f).filter((m) => m.method === 'turn/start').length, 1, 'cancelled uncertain input never starts a compensating turn after restart');
+  msgs.push(userMsg('cold-stop-fresh', 'FRESH_AFTER_COLD_STOP'));
+  const completed = await driveUntilSettled(recovered, id, msgs);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.threadId, first.threadId);
+  const starts = readTranscript(f).filter((m) => m.method === 'turn/start');
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].params.input[0].text, 'FRESH_AFTER_COLD_STOP');
+});
+
+test('abort requests flush cancellation state and surface a persistence failure separately from interruption', async (t) => {
+  const f = fixture();
+  withCodexHome(t, f);
+  const id = 'relay-stop-persist-error';
+  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+  t.after(() => broker.dispose());
+  await broker.step({ sessionId: id, messages: [userMsg('stop-save', JSON.stringify({ mode: 'hold' }))], exec: execOf(id) });
+  let flushRequested = false;
+  broker.persistDurable = async (_state, options) => {
+    flushRequested = options?.flush === true;
+    throw new Error('cancellation storage unavailable');
+  };
+  const stopped = await broker.abortChild(id, 'user Stop');
+  assert.equal(flushRequested, true);
+  assert.equal(stopped.persistenceError, 'cancellation storage unavailable');
+  assert.ok(readTranscript(f).some((m) => m.method === 'turn/interrupt'), 'worker interruption is still requested despite the storage failure');
+});
+
+test('unconfirmed Stop persists pending cancellation before waiting and holds fresh input until authoritative terminal state', async (t) => {
+  for (const behavior of ['reject', 'acknowledge-running']) {
+    const f = fixture();
+    withCodexHome(t, f);
+    const id = `relay-stop-unconfirmed-${behavior}`;
+    const stateDir = path.join(f.root, 'state');
+    const broker = setupBroker(f, makeHeader(id, f.cwd), stateDir, { rpcTimeoutMs: 200 });
+    t.after(() => broker.dispose());
+    const msgs = [userMsg('unconfirmed-original', JSON.stringify({ mode: 'hold' }))];
+    const first = await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+    const runtime = broker.getState(id).runtime;
+    const call = runtime.client.call.bind(runtime.client);
+    const entered = deferred();
+    const release = deferred();
+    let firstInterrupt = true;
+    runtime.client.call = async (method, ...args) => {
+      if (method !== 'turn/interrupt') return call(method, ...args);
+      if (firstInterrupt) {
+        firstInterrupt = false;
+        entered.resolve();
+        await release.promise;
+      }
+      if (behavior === 'reject') throw new Error('interrupt transport failed');
+      return {};
+    };
+    const signal = new AbortController();
+    signal.abort(new Error('Stop between relay calls'));
+    const stopping = broker.step({ sessionId: id, messages: msgs, exec: execOf(id, signal.signal) });
+    await entered.promise;
+    const saved = JSON.parse(fs.readFileSync(path.join(stateDir, `${id}.json`), 'utf8'));
+    assert.equal(saved.interruptPending, true, 'pending Stop is durable before confirmation can hang');
+    assert.ok(saved.cancelledInputIds.includes('unconfirmed-original'));
+    release.resolve();
+    const result = await stopping;
+    assert.equal(result.status, 'uncertain', behavior);
+    assert.equal(broker.getState(id).interruptPending, true);
+    assert.equal((await broker.getState(id).pendingInterruptPromise).stopped, false);
+
+    msgs.push(userMsg('unconfirmed-fresh', 'RUN_ONLY_AFTER_STOP_IS_CONFIRMED'));
+    const held = await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+    assert.equal(held.status, 'uncertain');
+    assert.equal(readTranscript(f).filter((m) => m.method === 'turn/start').length, 1);
+    assert.equal(readTranscript(f).filter((m) => m.method === 'turn/steer').length, 0, 'fresh input is not sent into the worker whose stopping is unconfirmed');
+
+    runtime.client.call = call;
+    const resumed = await driveUntilSettled(broker, id, msgs);
+    assert.equal(resumed.status, 'completed');
+    assert.equal(resumed.threadId, first.threadId);
+    assert.equal(broker.getState(id).interruptPending, false);
+    const starts = readTranscript(f).filter((m) => m.method === 'turn/start');
+    assert.equal(starts.length, 2);
+    assert.equal(starts[1].params.input[0].text, 'RUN_ONLY_AFTER_STOP_IS_CONFIRMED');
+    broker.dispose();
+  }
+});
+
+test('a hanging stop request reaches its bounded confirmation deadline without claiming abortion', async (t) => {
+  const f = fixture();
+  withCodexHome(t, f);
+  const id = 'relay-stop-deadline';
+  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+  t.after(() => broker.dispose());
+  const msgs = [userMsg('stop-deadline', JSON.stringify({ mode: 'hold' }))];
+  await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
+  broker.rpcTimeoutMs = 60;
+  const runtime = broker.getState(id).runtime;
+  const call = runtime.client.call.bind(runtime.client);
+  const release = deferred();
+  runtime.client.call = (method, ...args) => method === 'turn/interrupt' ? release.promise : call(method, ...args);
+  const signal = new AbortController();
+  signal.abort(new Error('Stop with unavailable server'));
+  const result = await broker.step({ sessionId: id, messages: msgs, exec: execOf(id, signal.signal) });
+  assert.equal(result.status, 'uncertain');
+  assert.equal(broker.getState(id).interruptPending, true);
+  assert.equal((await broker.getState(id).pendingInterruptPromise).stopped, false);
+  release.resolve({});
+  runtime.client.call = call;
+});
+
+test('Stop before the first thread binding survives cold recovery and only fresh input starts work', async (t) => {
+  const f = fixture();
+  withCodexHome(t, f);
+  const id = 'relay-stop-before-binding';
+  const header = makeHeader(id, f.cwd);
+  const stateDir = path.join(f.root, 'state');
+  const broker = setupBroker(f, header, stateDir);
+  t.after(() => broker.dispose());
+  const messages = [userMsg('unbound-old', 'OLD_CANCELLED_INPUT')];
+  const signal = new AbortController();
+  signal.abort(new Error('Stop before first tool call'));
+  assert.equal((await broker.step({ sessionId: id, messages, exec: execOf(id, signal.signal) })).status, 'aborted');
+  assert.equal(readTranscript(f).filter((entry) => entry.method === 'thread/start').length, 0);
+  broker.dispose();
+
+  const recovered = setupBroker(f, header, stateDir);
+  t.after(() => recovered.dispose());
+  const stopped = await recovered.step({ sessionId: id, messages, exec: execOf(id) });
+  assert.equal(stopped.status, 'aborted');
+  assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 0);
+  messages.push(userMsg('unbound-new', 'FRESH_AFTER_UNBOUND_STOP'));
+  assert.equal((await driveUntilSettled(recovered, id, messages)).status, 'completed');
+  const starts = readTranscript(f).filter((entry) => entry.method === 'turn/start');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].params.input[0].text, 'FRESH_AFTER_UNBOUND_STOP');
+});
+
+test('Stop persists before a pending first thread response and does not cancel later inbox messages', async (t) => {
+  for (const source of ['signal', 'abortChild', 'session-event']) {
+    const f = fixture();
+    withCodexHome(t, f);
+    const id = `relay-stop-pending-bind-${source}`;
+    const header = makeHeader(id, f.cwd);
+    const stateDir = path.join(f.root, 'state');
+    const broker = setupBroker(f, header, stateDir);
+    t.after(() => broker.dispose());
+    const listeners = new Map();
+    broker.ctx.on = (name, fn) => { listeners.set(name, fn); return () => listeners.delete(name); };
+    broker.attachSessionListeners();
+    const runtime = broker.ensureRuntime(id);
+    const startThread = runtime.controller.startThread.bind(runtime.controller);
+    const entered = deferred();
+    const release = deferred();
+    runtime.controller.startThread = async (...args) => {
+      const threadId = await startThread(...args);
+      entered.resolve();
+      await release.promise;
+      return threadId;
+    };
+    const messages = [userMsg('pending-bind-old', 'OLD_BEFORE_PENDING_BIND_STOP')];
+    const signal = new AbortController();
+    const pending = broker.step({ sessionId: id, messages, exec: execOf(id, signal.signal) });
+    await entered.promise;
+    assert.equal(broker.getState(id).threadId, null);
+    let stopping;
+    if (source === 'signal') signal.abort(new Error('Stop during thread creation'));
+    else if (source === 'abortChild') stopping = broker.abortChild(id, 'Stop during thread creation');
+    else listeners.get('session/event')({ id, header }, { type: 'turn/end', data: { reason: { kind: 'aborted' } } });
+    const cancellationFile = path.join(stateDir, 'cancellations', id + '.json');
+    assert.equal(fs.existsSync(cancellationFile), true, 'cancellation snapshot exists before the blocked RPC can complete');
+    assert.deepEqual(JSON.parse(fs.readFileSync(cancellationFile, 'utf8')).cancelledInputIds, ['pending-bind-old']);
+    messages.push(userMsg('pending-bind-fresh', 'FRESH_ARRIVED_AFTER_STOP'));
+
+    const recovered = setupBroker(f, header, stateDir);
+    t.after(() => recovered.dispose());
+    const oldOnly = await recovered.step({ sessionId: id, messages: messages.slice(0, 1), exec: execOf(id) });
+    assert.equal(oldOnly.status, 'aborted');
+    assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 0);
+    release.resolve();
+    assert.equal((await pending).status, 'aborted');
+    if (stopping) await stopping;
+    // Wait behind the event-triggered abort lock before continuing this worker.
+    await broker.withChildLock(id, async () => {});
+    assert.equal(broker.getState(id).cancelledInputIds.has('pending-bind-fresh'), false);
+    const completed = await driveUntilSettled(broker, id, messages);
+    assert.equal(completed.status, 'completed');
+    const starts = readTranscript(f).filter((entry) => entry.method === 'turn/start');
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].params.input[0].text, 'FRESH_ARRIVED_AFTER_STOP');
+    broker.dispose();
+    recovered.dispose();
+  }
+});
+
+test('a relay Session stopped before its first adapter call persists cancellation without a broker state', async (t) => {
+  const f = fixture();
+  const id = 'relay-stop-before-adapter';
+  const header = makeHeader(id, f.cwd);
+  const stateDir = path.join(f.root, 'state');
+  const broker = setupBroker(f, header, stateDir);
+  t.after(() => broker.dispose());
+  const messages = [userMsg('before-adapter-old', 'DO_NOT_RESTART_FIRST_ADAPTER_INPUT')];
+  const session = { id, header, deriveMessages: () => messages };
+  const listeners = new Map();
+  broker.ctx.get = (name) => name === 'sessions' ? { get: () => session } : undefined;
+  broker.ctx.on = (name, fn) => { listeners.set(name, fn); return () => listeners.delete(name); };
+  broker.attachSessionListeners();
+  listeners.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'aborted' } } });
+  const file = path.join(stateDir, 'cancellations', id + '.json');
+  assert.equal(fs.existsSync(file), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).cancelledInputIds, ['before-adapter-old']);
+  await broker.withChildLock(id, async () => {});
+});
+
+test('adapter metadata cannot overwrite a newer Session cursor before hydration of a stale snapshot', async (t) => {
+  for (const hasIntermediateRevision of [false, true]) {
+    const f = fixture();
+    const id = 'relay-stale-snapshot';
+    const header = makeHeader(id, f.cwd);
+    const stateDir = path.join(f.root, 'state');
+    fs.mkdirSync(stateDir);
+    fs.writeFileSync(path.join(stateDir, id + '.json'), JSON.stringify({ sessionId: id, threadId: 'original-thread', revision: 5, processedIds: ['stale-input'] }));
+    const events = [];
+    const add = (revision, input) => events.push({ type: 'plugin:dsh-subagent-codex-native/relay-state', ignorable: true, data: { sessionId: id, threadId: 'original-thread', revision, processedIds: [input] } });
+    if (hasIntermediateRevision) add(6, 'intermediate-input');
+    add(10, 'newest-input');
+    const session = { header, readEvents: async () => events };
+    const broker = setupBroker(f, header, stateDir);
+    t.after(() => broker.dispose());
+    broker.store.ctx = { get: (name) => name === 'sessions' ? { get: () => session } : undefined };
+    broker.store.recordApi = { appendPluginRecord(_session, type, data) { events.push({ type, data, ignorable: true }); } };
+    const count = events.length;
+    broker.noteAdapterCall(id, { toolNames: [TOOL_NAME], header });
+    await broker.store.appendChain;
+    assert.equal(events.length, count, 'adapter metadata cannot persist a cursor before reading both durable copies');
+    const restored = await broker.hydrateState(broker.getState(id));
+    assert.deepEqual([...restored.processedIds], ['newest-input']);
+    assert.equal(restored.revision, 10);
+  }
+});
+
+test('a relay step queued before Stop cannot submit after the active step releases its lock', async (t) => {
+  const f = fixture();
+  withCodexHome(t, f);
+  const id = 'relay-stop-queued-step';
+  const header = makeHeader(id, f.cwd);
+  const stateDir = path.join(f.root, 'state');
+  const broker = setupBroker(f, header, stateDir);
+  t.after(() => broker.dispose());
+  const entered = deferred();
+  const release = deferred();
+  const findActive = broker.findActiveTurnId.bind(broker);
+  let first = true;
+  broker.findActiveTurnId = async (...args) => {
+    if (first) { first = false; entered.resolve(); await release.promise; }
+    return findActive(...args);
+  };
+  const initial = [userMsg('queued-stop-first', 'FIRST_CANCELLED_INPUT')];
+  const active = broker.step({ sessionId: id, messages: initial, exec: execOf(id) });
+  await entered.promise;
+  const queuedMessages = [...initial, userMsg('queued-stop-second', 'QUEUED_BEFORE_STOP')];
+  const queued = broker.step({ sessionId: id, messages: queuedMessages, exec: execOf(id) });
+  const stopped = broker.abortChild(id, 'Stop with a queued relay call');
+  const cancelled = JSON.parse(fs.readFileSync(path.join(stateDir, 'cancellations', id + '.json'), 'utf8'));
+  assert.deepEqual(cancelled.cancelledInputIds, ['queued-stop-first', 'queued-stop-second']);
+  release.resolve();
+  const results = await Promise.all([active, queued, stopped]);
+  assert.deepEqual(results.map((result) => result.status), ['aborted', 'aborted', 'aborted']);
+  assert.equal(readTranscript(f).filter((entry) => ['turn/start', 'turn/steer'].includes(entry.method)).length, 0);
+  const recovered = setupBroker(f, header, stateDir);
+  t.after(() => recovered.dispose());
+  assert.equal((await recovered.step({ sessionId: id, messages: queuedMessages, exec: execOf(id) })).status, 'aborted');
+  queuedMessages.push(userMsg('queued-stop-fresh', 'FRESH_AFTER_QUEUED_STOP'));
+  assert.equal((await driveUntilSettled(recovered, id, queuedMessages)).status, 'completed');
+  const starts = readTranscript(f).filter((entry) => entry.method === 'turn/start');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].params.input[0].text, 'FRESH_AFTER_QUEUED_STOP');
+});
+
+test('separate DSH turns stopped before a tool call each persist their current Session inputs', async (t) => {
+  const f = fixture();
+  const id = 'relay-repeated-early-stop';
+  const header = makeHeader(id, f.cwd);
+  const stateDir = path.join(f.root, 'state');
+  const broker = setupBroker(f, header, stateDir);
+  t.after(() => broker.dispose());
+  const messages = [userMsg('early-stop-first', 'FIRST_EARLY_STOP')];
+  const events = [{ type: 'turn/start', data: { turn: 1 } }];
+  const session = { id, header, deriveMessages: () => messages, ownEvents: () => events };
+  const listeners = new Map();
+  broker.ctx.get = (name) => name === 'sessions' ? { get: () => session } : undefined;
+  broker.ctx.on = (name, fn) => { listeners.set(name, fn); return () => listeners.delete(name); };
+  broker.attachSessionListeners();
+  const end = (turn) => listeners.get('session/event')(session, { type: 'turn/end', data: { turn, reason: { kind: 'aborted' } } });
+  end(1);
+  await broker.withChildLock(id, async () => {});
+  broker.getState(id).lastEffectiveMessages = messages.slice();
+  messages.push(userMsg('early-stop-second', 'SECOND_EARLY_STOP'));
+  events.push({ type: 'turn/start', data: { turn: 2 } });
+  broker.noteAdapterCall(id, { header, toolNames: [TOOL_NAME] });
+  end(2);
+  await broker.withChildLock(id, async () => {});
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, 'cancellations', id + '.json'), 'utf8')).cancelledInputIds, ['early-stop-first', 'early-stop-second']);
+  messages.push(userMsg('late-fresh-input', 'FRESH_AFTER_SECOND_STOP'));
+  end(2);
+  await broker.withChildLock(id, async () => {});
+  assert.equal(broker.getState(id).cancelledInputIds.has('late-fresh-input'), false, 'a duplicate end event cannot cancel later input');
+});
+
+test('Stop discovers and interrupts a newer server turn when its start response was lost', async (t) => {
+  const f = fixture();
+  const id = 'relay-stop-stale-turn';
+  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+  t.after(() => broker.dispose());
+  const state = broker.ensureSession(id);
+  Object.assign(state, { threadId: 'bound-thread', lastTurnId: 'previous-turn', turnsOnThread: 1, loadedFromStore: true, inflightOp: { kind: 'start', messageIds: ['lost-start'] } });
+  const interrupted = [];
+  let status = 'inProgress';
+  state.runtime = {
+    dispose() {},
+    controller: { threads: new Map(), fireInterruptImmediate(_threadId, turnId) { interrupted.push(turnId); } },
+    client: { async call(method, params) {
+      if (method === 'turn/interrupt') { interrupted.push(params.turnId); if (params.turnId === 'newer-turn') status = 'interrupted'; return {}; }
+      if (method === 'thread/turns/list') return { data: [{ id: 'newer-turn', status }] };
+      throw new Error('unexpected method');
+    } },
+  };
+  await broker.abortChild(id, 'Stop after lost start response');
+  assert.ok(interrupted.includes('newer-turn'), 'the server active turn is interrupted even when lastTurnId is stale');
+  assert.equal(status, 'interrupted');
+});
+
+test('a timed-out Stop confirmation cannot issue another RPC after fresh work is admitted', async (t) => {
+  const f = fixture();
+  const id = 'relay-stop-late-confirmation';
+  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'), { rpcTimeoutMs: 20 });
+  t.after(() => broker.dispose());
+  const state = broker.ensureSession(id);
+  Object.assign(state, { threadId: 'bound-thread', lastTurnId: 'old-turn', turnsOnThread: 1, interruptPending: true });
+  const release = deferred();
+  const calls = [];
+  state.runtime = { dispose() {}, controller: { threads: new Map() }, client: { call(method) { calls.push(method); return release.promise; } } };
+  assert.equal((await broker.confirmInterruption(state, 'old-turn')).stopped, false);
+  state.interruptPending = false;
+  state.lastTurnId = 'fresh-turn';
+  release.resolve({});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ['turn/interrupt']);
+});
+
+test('a confirmed bound Stop remains aborted after cold recovery without new input', async (t) => {
+  const f = fixture();
+  withCodexHome(t, f);
+  const id = 'relay-stopped-terminal-recovery';
+  const header = makeHeader(id, f.cwd);
+  const stateDir = path.join(f.root, 'state');
+  const broker = setupBroker(f, header, stateDir);
+  t.after(() => broker.dispose());
+  const messages = [userMsg('terminal-stop-input', JSON.stringify({ mode: 'hold' }))];
+  const running = await broker.step({ sessionId: id, messages, exec: execOf(id) });
+  assert.equal((await broker.abortChild(id, 'Stop before recovery')).status, 'aborted');
+  broker.dispose();
+  const recovered = setupBroker(f, header, stateDir);
+  t.after(() => recovered.dispose());
+  const result = await recovered.step({ sessionId: id, messages, exec: execOf(id) });
+  assert.equal(result.status, 'aborted');
+  assert.equal(result.threadId, running.threadId);
+  assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 1);
 });

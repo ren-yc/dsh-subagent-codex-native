@@ -6,6 +6,7 @@ const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
 
 const RECORD_TYPE = 'plugin:dsh-subagent-codex-native/relay-state';
+const CANCELLATION_RECORD_TYPE = 'plugin:dsh-subagent-codex-native/relay-cancellation';
 const REPORT_FILE = 'relay-report.json';
 
 let cachedRecordApi = null;
@@ -50,11 +51,23 @@ function recordSignature(state) {
     durableBound: Boolean(state.durableBound),
     turnsOnThread: state.turnsOnThread || 0,
     lastTurnId: state.lastTurnId || null,
-    processedCount: ids.length,
-    lastProcessedId: ids.at(-1) || null,
+    processedIds: ids,
+    processedCount: state.processedCount || 0,
+    cancelledInputIds: [...(state.cancelledInputIds || [])],
+    interruptPending: Boolean(state.interruptPending),
     inflightOp: state.inflightOp || null,
     phase: state.phase || 'idle',
     finalText: state.finalText || null,
+  });
+}
+
+function cursorSignature(record) {
+  return JSON.stringify({
+    processedIds: [...(record.processedIds || [])].map(String).sort(),
+    processedCount: Number(record.processedCount) || 0,
+    cancelledInputIds: [...(record.cancelledInputIds || [])].map(String).sort(),
+    interruptPending: Boolean(record.interruptPending),
+    inflightOp: record.inflightOp || null,
   });
 }
 
@@ -62,7 +75,7 @@ function snapshotFromState(state) {
   return {
     schemaVersion: 2,
     relayAbiVersion: 1,
-    revision: (state.revision || 0) + 1,
+    revision: state.revision || 0,
     sessionId: state.sessionId,
     phase: state.phase,
     parentSession: state.header?.parentSession,
@@ -74,12 +87,24 @@ function snapshotFromState(state) {
     turnsOnThread: state.turnsOnThread || 0,
     processedIds: [...state.processedIds],
     processedCount: state.processedCount || 0,
+    cancelledInputIds: [...(state.cancelledInputIds || [])],
+    interruptPending: Boolean(state.interruptPending),
     inflightOp: state.inflightOp || undefined,
     finalText: state.finalText || undefined,
     result: state.lastResult || undefined,
     createdAt: state.createdAt,
     updatedAt: new Date().toISOString(),
   };
+}
+
+function cancellationIds(record, sessionId) {
+  if (!record || record.version !== 1 || typeof record.sessionId !== 'string' || !record.sessionId
+    || record.sessionId !== String(sessionId)
+    || !Array.isArray(record.cancelledInputIds)
+    || record.cancelledInputIds.some((id) => typeof id !== 'string' || !id)) {
+    throw new Error(`codex-native-relay: invalid cancellation record for child ${sessionId}`);
+  }
+  return record.cancelledInputIds;
 }
 
 /**
@@ -100,9 +125,27 @@ class RelayStateStore {
     this.corruptFiles = new Map();
     this.snapshots = new Map();
     this.appendChain = Promise.resolve();
+    this.requestedSignatures = new Map();
+    this.committedSignatures = new Map();
+    this.cancellations = new Map();
+    this.corruptCancellations = new Map();
+    this.cancellationSignatures = new Map();
+    this.cancellationAppendChain = Promise.resolve();
     if (this.stateDir) {
       fs.mkdirSync(this.stateDir, { recursive: true });
       this.readSnapshots();
+      this.cancellationDir = path.join(this.stateDir, 'cancellations');
+      const cancellationFiles = fs.existsSync(this.cancellationDir) ? fs.readdirSync(this.cancellationDir) : [];
+      for (const file of cancellationFiles.filter((name) => name.endsWith('.json'))) {
+        try {
+          const record = JSON.parse(fs.readFileSync(path.join(this.cancellationDir, file), 'utf8'));
+          const ids = cancellationIds(record, record?.sessionId);
+          if (file !== safeFileName(record.sessionId)) throw new Error('cancellation filename does not match sessionId');
+          this.cancellations.set(record.sessionId, new Set(ids));
+        } catch (err) {
+          this.corruptCancellations.set(file, String(err?.message || err));
+        }
+      }
     }
   }
 
@@ -157,22 +200,24 @@ class RelayStateStore {
 
   /**
    * Aggregate all plugin records committed to this Session log. Because a
-   * session log is append-only, message deduplication state (`processedIds`)
-   * and the first-bound Codex `threadId` are monotonic facts accumulated across
-   * records, never properties of a single latest row alone.
+   * session log is append-only, the first-bound Codex `threadId` is immutable.
+   * Input cursors are complete versioned states: a proven undelivered submission
+   * may remove ids again, so older records must never restore those ids.
    */
-  async readSessionRecord(sessionId, sessionArg) {
+  async readSessionEvents(sessionId, sessionArg) {
     const session = sessionArg || this.sessionFromCtx(sessionId);
-    if (!session) return undefined;
-    let events;
+    if (!session) return [];
     try {
-      if (typeof session.readEvents === 'function') events = await session.readEvents();
-      else if (typeof session.ownEvents === 'function') events = session.ownEvents();
-      else if (Array.isArray(session.events)) events = session.events;
-      else return undefined;
+      if (typeof session.readEvents === 'function') return await session.readEvents();
+      if (typeof session.ownEvents === 'function') return session.ownEvents();
+      return Array.isArray(session.events) ? session.events : [];
     } catch (err) {
       throw new Error(`codex-native-relay: cannot read persisted relay records for session ${sessionId}: ${String(err?.message || err)}`);
     }
+  }
+
+  async readSessionRecord(sessionId, sessionArg) {
+    const events = await this.readSessionEvents(sessionId, sessionArg);
     const records = [];
     for (const ev of events || []) {
       if (!ev || ev.type !== RECORD_TYPE || !ev.data || typeof ev.data !== 'object') continue;
@@ -186,20 +231,26 @@ class RelayStateStore {
 
     let firstBoundThreadId = null;
     const boundThreadIds = new Set();
-    let latest = records[0];
+    let latest;
     let maxRevision = 0;
-    const processedIds = new Set();
-    let maxTurns = 0;
+    const revisions = new Map();
     for (const r of records) {
       if (r.threadId) {
         boundThreadIds.add(String(r.threadId));
         if (!firstBoundThreadId) firstBoundThreadId = String(r.threadId);
       }
-      if (Array.isArray(r.processedIds)) for (const id of r.processedIds) if (id) processedIds.add(String(id));
-      maxTurns = Math.max(maxTurns, Number(r.turnsOnThread) || 0);
       const rev = Number(r.revision) || 0;
       maxRevision = Math.max(maxRevision, rev);
-      if (rev >= (Number(latest.revision) || 0)) latest = r;
+      if (r.threadId && rev > 0) {
+        const signature = cursorSignature(r);
+        if (revisions.has(rev) && revisions.get(rev) !== signature) {
+          throw new Error(`codex-native-relay: conflicting input cursors at revision ${rev} for child ${sessionId}`);
+        }
+        revisions.set(rev, signature);
+      }
+      // Legacy unbound records can trail a valid binding. They may advance the
+      // revision floor but cannot replace that binding's complete input cursor.
+      if (r.threadId && (!latest || rev >= (Number(latest.revision) || 0))) latest = r;
     }
     // A thread binding is immutable for the life of a child session. Multiple
     // distinct threadIds in one child's session log mean a bug already forked
@@ -209,12 +260,15 @@ class RelayStateStore {
         `codex-native-relay: child ${sessionId} has multiple Codex threadIds in its session records (${[...boundThreadIds].join(', ')}); refusing to guess which thread to resume`,
       );
     }
+    latest ||= records.reduce((a, b) => (Number(b.revision) || 0) >= (Number(a.revision) || 0) ? b : a);
     return {
       ...latest,
       threadId: firstBoundThreadId || null,
       durableBound: Boolean(firstBoundThreadId || latest.durableBound),
-      turnsOnThread: Math.max(maxTurns, Number(latest.turnsOnThread) || 0),
-      processedIds: [...processedIds],
+      turnsOnThread: Number(latest.turnsOnThread) || 0,
+      processedIds: Array.isArray(latest.processedIds) ? latest.processedIds.map(String) : [],
+      cancelledInputIds: Array.isArray(latest.cancelledInputIds) ? latest.cancelledInputIds.map(String) : [],
+      cursorRevision: firstBoundThreadId ? (Number(latest.revision) || 0) : -1,
       revision: maxRevision,
     };
   }
@@ -232,22 +286,31 @@ class RelayStateStore {
     this.assertNoCorruptFor(sessionId);
     const snap = this.getSnapshot(sessionId);
     const rec = await this.readSessionRecord(sessionId, sessionArg);
+    this.assertNoCorruptCancellationFor(sessionId);
+    const cancellationEvents = await this.readSessionEvents(sessionId, sessionArg);
+    const cancelled = new Set(this.cancellations.get(String(sessionId)) || []);
+    for (const ev of cancellationEvents || []) {
+      if (ev?.type !== CANCELLATION_RECORD_TYPE || ev.ignorable === false) continue;
+      for (const id of cancellationIds(ev.data, sessionId)) cancelled.add(id);
+    }
+    this.cancellations.set(String(sessionId), cancelled);
     if (snap?.threadId && rec?.threadId && snap.threadId !== rec.threadId) {
       throw new Error(
         `codex-native-relay: conflicting Codex thread bindings for child ${sessionId} `
         + `(session record ${rec.threadId} vs snapshot ${snap.threadId}); refusing to pick one`,
       );
     }
-    const recRev = Number(rec?.revision) || 0;
-    const snapRev = Number(snap?.revision) || 0;
-    const processedIds = new Set([
-      ...(Array.isArray(rec?.processedIds) ? rec.processedIds : []),
-      ...(Array.isArray(snap?.processedIds) ? snap.processedIds : []),
-    ]);
+    const recRev = rec?.threadId ? (Number(rec.cursorRevision ?? rec.revision) || 0) : -1;
+    const snapRev = snap?.threadId ? (Number(snap.revision) || 0) : -1;
+    if (recRev >= 0 && snapRev >= 0 && recRev === snapRev && cursorSignature(rec) !== cursorSignature(snap)) {
+      throw new Error(`codex-native-relay: conflicting snapshot and Session input cursors at revision ${recRev} for child ${sessionId}`);
+    }
     let inflightOp;
     if (recRev >= snapRev) inflightOp = rec?.inflightOp || undefined;
     else inflightOp = snap?.inflightOp || undefined;
     const newest = recRev >= snapRev ? (rec || snap || {}) : (snap || rec || {});
+    const processedIds = new Set(Array.isArray(newest.processedIds) ? newest.processedIds : []);
+    const cancelledInputIds = new Set([...(Array.isArray(newest.cancelledInputIds) ? newest.cancelledInputIds : []), ...cancelled]);
     const threadId = rec?.threadId || snap?.threadId || undefined;
     const finalText = threadId
       ? (newest.finalText || rec?.finalText || snap?.finalText || null)
@@ -260,26 +323,100 @@ class RelayStateStore {
       activeTurnId: null,
       processedIds,
       processedCount: Number(newest.processedCount) || 0,
+      cancelledInputIds,
+      interruptPending: Boolean(newest.interruptPending),
       inflightOp: inflightOp || undefined,
       abortRequested: false,
-      phase: 'idle',
+      phase: !threadId && cancelledInputIds.size
+        ? 'aborted'
+        : (['completed', 'aborted', 'failed'].includes(newest.phase) ? newest.phase : 'idle'),
       finalText,
       lastResult: newest.result || null,
-      revision: Math.max(recRev, snapRev),
-      restored: Boolean(rec || snap),
+      cursorRevision: Math.max(recRev, snapRev),
+      revision: Math.max(Number(rec?.revision) || 0, Number(snap?.revision) || 0),
+      restored: Boolean(rec || snap || cancelled.size),
     };
+  }
+
+  assertNoCorruptCancellationFor(sessionId) {
+    const file = safeFileName(sessionId);
+    if (this.corruptCancellations.has(file)) {
+      throw new Error(`codex-native-relay: corrupt cancellation snapshot for child ${sessionId}: ${this.corruptCancellations.get(file)}`);
+    }
+  }
+
+  // Cancellation has no binding or cursor revision. Its ids only accumulate,
+  // including before thread/start returns and while ordinary persistence waits.
+  persistCancelledInputs(state) {
+    const sessionId = String(state.sessionId);
+    this.assertNoCorruptCancellationFor(sessionId);
+    const ids = new Set([...(this.cancellations.get(sessionId) || []), ...state.cancelledInputIds]);
+    const payload = { version: 1, sessionId, cancelledInputIds: [...ids].sort() };
+    cancellationIds(payload, sessionId);
+    this.cancellations.set(sessionId, ids);
+    const signature = JSON.stringify(payload.cancelledInputIds);
+    let snapshotWritten = false;
+    let snapshotError;
+    if (this.cancellationDir) {
+      try {
+        fs.mkdirSync(this.cancellationDir, { recursive: true });
+        this.writeAtomic(path.join(this.cancellationDir, safeFileName(sessionId)), JSON.stringify(payload, null, 2) + '\n');
+        snapshotWritten = true;
+      } catch (err) {
+        snapshotError = err;
+      }
+    }
+    const run = async () => {
+      const api = await this.ensureRecordApi();
+      const session = this.sessionFromCtx(sessionId);
+      if (!api || !session) return false;
+      const previous = this.cancellationSignatures.get(sessionId);
+      if (previous?.session !== session || previous.signature !== signature) {
+        api.appendPluginRecord(session, CANCELLATION_RECORD_TYPE, payload);
+        this.cancellationSignatures.set(sessionId, { session, signature });
+      }
+      const sessions = this.ctx?.get?.('sessions');
+      if (typeof sessions?.flush !== 'function' || !await sessions.flush(session)) {
+        throw new Error('no Session durability listener participated in cancellation flush');
+      }
+      return true;
+    };
+    this.cancellationAppendChain = this.cancellationAppendChain.catch(() => {}).then(run);
+    if (snapshotWritten) {
+      this.cancellationAppendChain.catch((err) => {
+        this.logger?.warn?.(`codex-native-relay: Session cancellation persistence failed; durable snapshot retained: ${String(err?.message || err)}`);
+      });
+      return Promise.resolve(true);
+    }
+    return this.cancellationAppendChain.then((sessionWritten) => {
+      if (!sessionWritten) {
+        throw new Error(snapshotError?.message || 'neither a cancellation snapshot nor a Session cancellation record could be persisted');
+      }
+      return true;
+    }).catch((err) => {
+      throw new Error(`codex-native-relay: durable cancellation write failed: ${String(err?.message || err)}`);
+    });
   }
 
   /** Persist synchronously to stateDir (atomic rename) and append to session log if changed. */
   persist(state, { required = false, flush = false, forceSession = false, lightweight = false } = {}) {
     // Never write an unbound (threadId=null) plugin record to a Session log:
     // a pre-bind write must not sit after an already-bound thread in an append-only log.
-    if (!state.threadId) return Promise.resolve();
+    if (!state.threadId) {
+      return required
+        ? Promise.reject(new Error('codex-native-relay: cannot persist an unbound child state'))
+        : Promise.resolve(false);
+    }
 
-    if (!lightweight) state.revision = (state.revision || 0) + 1;
+    const sig = recordSignature(state);
+    if (!lightweight || this.requestedSignatures.get(state.sessionId) !== sig) {
+      state.revision = (state.revision || 0) + 1;
+    }
+    this.requestedSignatures.set(state.sessionId, sig);
     state.updatedAt = new Date().toISOString();
     const snap = snapshotFromState(state);
-    if (!lightweight) state.revision = snap.revision;
+    let snapshotWritten = false;
+    let snapshotError;
     if (!lightweight && this.stateDir) {
       try {
         const file = path.join(this.stateDir, safeFileName(state.sessionId));
@@ -287,14 +424,12 @@ class RelayStateStore {
         this.snapshots.set(state.sessionId, snap);
         this.corruptFiles.delete(safeFileName(state.sessionId));
         this.writeReport();
+        snapshotWritten = true;
       } catch (err) {
+        snapshotError = err;
         this.logger?.warn?.(`codex-native-relay: cannot persist broker snapshot: ${String(err?.message || err)}`);
-        if (required) throw new Error(`codex-native-relay: durable snapshot write failed: ${String(err?.message || err)}`);
       }
     }
-    const sig = recordSignature(state);
-    if (!forceSession && sig === state.lastLoggedSignature) return Promise.resolve();
-    state.lastLoggedSignature = sig;
     const payload = {
       version: 1,
       sessionId: state.sessionId,
@@ -304,6 +439,9 @@ class RelayStateStore {
       turnsOnThread: state.turnsOnThread || 0,
       lastTurnId: state.lastTurnId || null,
       processedIds: [...state.processedIds],
+      processedCount: state.processedCount || 0,
+      cancelledInputIds: [...(state.cancelledInputIds || [])],
+      interruptPending: Boolean(state.interruptPending),
       inflightOp: state.inflightOp || null,
       phase: state.phase || 'idle',
       finalText: state.finalText || null,
@@ -313,26 +451,41 @@ class RelayStateStore {
       if (!api) return false;
       const session = this.sessionFromCtx(state.sessionId);
       if (!session) return false;
-      api.appendPluginRecord(session, RECORD_TYPE, payload);
-      if (flush && this.ctx) {
-        const sessions = this.ctx.get?.('sessions');
-        if (typeof sessions?.flush === 'function') {
-          const ok = await sessions.flush(session);
-          if (!ok) throw new Error('no Session durability listener participated in flush');
+      const previous = this.committedSignatures.get(state.sessionId);
+      if (forceSession || previous?.session !== session || previous.signature !== sig) {
+        api.appendPluginRecord(session, RECORD_TYPE, payload);
+        this.committedSignatures.set(state.sessionId, { session, signature: sig });
+        state.lastLoggedSignature = sig;
+      }
+      if (flush) {
+        const sessions = this.ctx?.get?.('sessions');
+        if (typeof sessions?.flush !== 'function' || !await sessions.flush(session)) {
+          throw new Error('no Session durability listener participated in flush');
         }
       }
       return true;
     };
     this.appendChain = this.appendChain.catch(() => {}).then(run);
+    if (snapshotWritten) {
+      this.appendChain.catch((err) => {
+        this.logger?.warn?.(`codex-native-relay: Session persistence failed; durable snapshot retained: ${String(err?.message || err)}`);
+      });
+      return Promise.resolve(true);
+    }
     if (required) {
-      return this.appendChain.catch((err) => {
-        throw new Error(`codex-native-relay: session plugin record write failed: ${String(err?.message || err)}`);
+      return this.appendChain.then((sessionWritten) => {
+        if (!sessionWritten) {
+          throw new Error(snapshotError?.message || 'neither a snapshot nor a Session plugin record could be persisted');
+        }
+        return true;
+      }).catch((err) => {
+        throw new Error(`codex-native-relay: durable relay state write failed: ${String(err?.message || err)}`);
       });
     }
     this.appendChain.catch((err) => {
       this.logger?.warn?.(`codex-native-relay: session plugin record append failed: ${String(err?.message || err)}`);
     });
-    return Promise.resolve();
+    return Promise.resolve(snapshotWritten);
   }
 
   writeReport() {
@@ -357,6 +510,7 @@ class RelayStateStore {
 
 module.exports = {
   RECORD_TYPE,
+  CANCELLATION_RECORD_TYPE,
   RelayStateStore,
   installAnchorFrom,
   loadSessionRecordApi,

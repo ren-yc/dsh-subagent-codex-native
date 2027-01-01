@@ -15,6 +15,15 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Stop persists an independent cancellation ledger before the first thread binding or a pending RPC completes; pre-stop queued calls cannot submit after the child lock is released, and distinct stopped DSH turns each retain their cancelled inputs.
+- Recovery no longer writes stale snapshot cursors before reading the newer Session state. Durable-record deduplication follows the live Session object, and a successful atomic snapshot does not wait for a blocked Session flush.
+- Stop discovers an active server turn even when a lost start response left the local turn id stale; expired stop confirmations cannot interrupt subsequently admitted work.
+- Relay child model changes are rejected before another model is called, with the configured route shown for recovery; DSH compaction is also blocked for relay children when a separate summarization model is selected.
+- Relay poll arguments now use only DSH-supported JSON Schema keywords, with optional positive safe integers checked at execution.
+- Recovery selects a complete versioned input cursor instead of merging withdrawn message ids, persists cancellation markers, and retries failed Session writes without prematurely deduplicating them. New submissions stop if neither durable storage path succeeds.
+- Reconciliation requires exact client message identity for delivery confirmation and authoritative complete history for non-delivery evidence; repeated text, failed history queries and partial history cannot trigger a blind resend. Budget expiry retains the unresolved submission.
+- Cancellation during a pending durable write or a late RPC response cannot submit new work or overwrite the cancelled generation.
+- Delegation mount timeout and disposal release the injection fiber, reject late service arrivals, and restore conflicting rows even when disposal overlaps initialization without writing YAML.
 - Steer/completion race: lead messages arriving just as a Codex turn completes are no longer marked processed and lost; undelivered messages start a follow-up turn on the same Codex thread.
 - Lost `turn/steer` or `turn/start` RPC responses enter reconciliation using `clientUserMessageId` and return `uncertain` until confirmed or ruled out, never blindly resending user instructions.
 - Cancellation safety: aborts and `interrupt_agent` / browser Stop apply a per-child generation fence and `turn/interrupt` inside the child lock so late RPC responses cannot overwrite `aborted`, and cancellation between tool calls interrupts an active Codex turn.

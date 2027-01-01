@@ -153,27 +153,40 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
   const loader = typeof ctx.get === 'function' ? ctx.get('loader') : undefined;
   const result = { mounted: false, reused: false, disabledRows: [], error: undefined };
 
-  const handle = { disposed: false, mountedFiber: null, restoreEntries: [] };
+  const handle = { disposed: false, mountedFiber: null, outerFiber: null, restoreEntries: [] };
+  let cancelMount;
+  let cleanupPromise;
   const safeDispose = async (fiber) => {
     if (!fiber || typeof fiber.dispose !== 'function') return;
     try { await Promise.resolve(fiber.dispose()); } catch {}
   };
 
-  const cleanup = async () => {
-    if (handle.disposed) return;
+  const cleanup = () => {
+    if (cleanupPromise) return cleanupPromise;
     handle.disposed = true;
-    if (handle.mountedFiber) {
-      await safeDispose(handle.mountedFiber);
-      handle.mountedFiber = null;
-    }
-    for (const { entry, originalOptions } of handle.restoreEntries.splice(0)) {
-      if (entry.options.disabled === true && originalOptions.disabled !== true) {
-        entry.options = originalOptions;
-        try { await entry.refresh(); } catch (err) {
-          logger?.warn?.(`codex-native-relay: failed to restore row ${originalOptions.id}: ${String(err?.message || err)}`);
+    cancelMount?.();
+    cleanupPromise = (async () => {
+      if (handle.disableTask) {
+        try { await handle.disableTask; } catch {}
+      }
+      if (handle.outerFiber) {
+        await safeDispose(handle.outerFiber);
+        handle.outerFiber = null;
+      }
+      if (handle.mountedFiber) {
+        await safeDispose(handle.mountedFiber);
+        handle.mountedFiber = null;
+      }
+      for (const { entry, originalOptions } of handle.restoreEntries.splice(0)) {
+        if (entry.options.disabled === true && originalOptions.disabled !== true) {
+          entry.options = originalOptions;
+          try { await entry.refresh(); } catch (err) {
+            logger?.warn?.(`codex-native-relay: failed to restore row ${originalOptions.id}: ${String(err?.message || err)}`);
+          }
         }
       }
-    }
+    })();
+    return cleanupPromise;
   };
   ctx.effect(() => cleanup, 'codex-native-relay.subagent-tool');
 
@@ -181,6 +194,7 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
     const candidates = [...loader.entries()]
       .filter((entry) => isToolSubagentRowName(entry.options?.name) && rowToolName(entry) === expected.toolName);
     for (const entry of candidates) {
+      if (handle.disposed) { await cleanup(); return result; }
       if (isMatchingRelayToolConfig(entry.options?.config, expected) && !entry.disabled) {
         result.reused = true;
         logger?.info?.(`codex-native-relay: reusing existing relay tool-subagent row ${entry.options.id}`);
@@ -188,8 +202,11 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
       }
       try {
         const originalOptions = { ...entry.options };
-        await disableEntryInMemory(entry);
         handle.restoreEntries.push({ entry, originalOptions });
+        handle.disableTask = disableEntryInMemory(entry);
+        await handle.disableTask;
+        handle.disableTask = null;
+        if (handle.disposed) { await cleanup(); return result; }
         result.disabledRows.push(String(originalOptions.id));
         logger?.info?.(`codex-native-relay: disabled tool-subagent row "${originalOptions.id}" (provider=${String(originalOptions.config?.provider)}) in memory so "${expected.toolName}" is unique; YAML files were not modified`);
       } catch (err) {
@@ -199,10 +216,17 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
   }
 
   const inject = ['tools', 'subagents'];
+  if (handle.disposed) { await cleanup(); return result; }
   try {
     const plugin = makeDelegationPlugin({ toolName: expected.toolName, relay, logger });
     await new Promise((resolve, reject) => {
       let done = false;
+      cancelMount = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        reject(new Error('delegation tool mount disposed'));
+      };
       const timer = setTimeout(() => {
         if (done) return;
         done = true;
@@ -211,7 +235,9 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
       timer.unref?.();
 
       const f = ctx.inject(inject, (scoped) => {
+        if (handle.disposed) return;
         const inner = scoped.plugin(plugin);
+        if (handle.disposed) { void safeDispose(inner); return; }
         handle.mountedFiber = inner;
         inner.await().then(() => {
           if (done || handle.disposed) return;
