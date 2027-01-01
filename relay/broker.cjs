@@ -612,18 +612,26 @@ class RelayBroker {
     };
   }
 
-  drainBlockingQuestions(sessionId) {
+  async drainBlockingQuestions(sessionId, turnId, signal) {
     const state = this.sessions.get(String(sessionId));
     if (!state?.runtime || !state.threadId) return 0;
-    const pending = state.runtime.controller.pendingFor(state.threadId);
+    const generation = state.generation;
+    const controller = state.runtime.controller;
+    const signals = [signal, state.turnAbortCtrl?.signal].filter(Boolean);
+    const questionSignal = signals.length ? AbortSignal.any(signals) : undefined;
+    const pending = controller.pendingFor(state.threadId);
     let count = 0;
     for (const item of pending) {
+      this.assertGeneration(state, generation, signal);
       try {
-        state.runtime.controller.respond(item.request_id, {});
-        count += 1;
-      } catch {}
+        await controller.respondEmpty(item.request_id, state.threadId, turnId, questionSignal);
+      } catch (err) {
+        throw new Error(`codex-native-relay: automatic empty answer failed: ${String(err?.message || err)}`, { cause: err });
+      }
+      this.assertGeneration(state, generation, signal);
+      count += 1;
+      state.autoAnsweredQuestions = (state.autoAnsweredQuestions || 0) + 1;
     }
-    if (count > 0) state.autoAnsweredQuestions = (state.autoAnsweredQuestions || 0) + count;
     return count;
   }
 
@@ -721,7 +729,7 @@ class RelayBroker {
     state.phase = status === 'inProgress' ? 'running' : 'idle';
     state.finalText = null;
     state.finalTurnId = null;
-    if (status !== 'inProgress') this.finishStepSnapshot(state, runtime.controller.report(state.threadId, latest.id), signal);
+    if (status !== 'inProgress') await this.finishStepSnapshot(state, runtime.controller.report(state.threadId, latest.id), signal);
     return true;
   }
 
@@ -1278,7 +1286,7 @@ class RelayBroker {
               if (state.lastTurnId && state.phase !== 'aborted') {
                 const report = runtime.controller.report(state.threadId, state.lastTurnId);
                 if (report && report.status && report.status !== 'inProgress') {
-                  return this.finishStepSnapshot(state, report, signal);
+                  return await this.finishStepSnapshot(state, report, signal);
                 }
               }
               return this.idleSnapshot(state, cwd);
@@ -1288,7 +1296,7 @@ class RelayBroker {
               // unsubmitted lead input: return running if a turn is active, else
               // return last known result so DSH loop admits inbox without spinning.
               const report = state.lastTurnId ? runtime.controller.report(state.threadId, state.lastTurnId) : null;
-              if (report && report.status === 'inProgress') return this.finishStepSnapshot(state, report, signal);
+              if (report && report.status === 'inProgress') return await this.finishStepSnapshot(state, report, signal);
               return {
                 status: 'running',
                 threadId: state.threadId || undefined,
@@ -1323,7 +1331,7 @@ class RelayBroker {
             if (signal?.aborted || state.abortRequested) return this.finishAbortedStep(state, turnId);
             const report = runtime.controller.report(state.threadId, turnId);
             if (report.status === 'inProgress' || report.status === 'waitingForInput') {
-              return this.finishStepSnapshot(state, report, signal);
+              return await this.finishStepSnapshot(state, report, signal);
             }
             // Turn finished within slice; record its final text/status before
             // checking whether unsubmitted lead input should start another turn.
@@ -1337,7 +1345,7 @@ class RelayBroker {
               continue;
             }
             if (!unsubmitted.length || startAttempts >= 2) {
-              if (!unsubmitted.length) return this.finishStepSnapshot(state, report, signal);
+              if (!unsubmitted.length) return await this.finishStepSnapshot(state, report, signal);
               state.activeTurnId = null;
               state.phase = report.status === 'completed' ? 'completed' : state.phase;
               state.finalText = cleanFinalText(report);
@@ -1360,7 +1368,7 @@ class RelayBroker {
               // hand control back to DSH loop so inbox is admitted cleanly.
               await this.waitSlice(state, activeTurnId, signal);
               this.assertGeneration(state, genAtEntry, signal);
-              return this.finishStepSnapshot(state, runtime.controller.report(state.threadId, activeTurnId), signal);
+              return await this.finishStepSnapshot(state, runtime.controller.report(state.threadId, activeTurnId), signal);
             }
             steerRounds += 1;
             const sr = await this.submitSteer(state, pendingNow, activeTurnId, signal);
@@ -1383,7 +1391,7 @@ class RelayBroker {
           }
           const report = runtime.controller.report(state.threadId, activeTurnId);
           if (report.status === 'inProgress' || report.status === 'waitingForInput') {
-            return this.finishStepSnapshot(state, report, signal);
+            return await this.finishStepSnapshot(state, report, signal);
           }
           // Turn completed during this slice: return its outcome unless lead input
           // arrived and was not yet steered (or turn was interrupted/failed while new
@@ -1394,11 +1402,11 @@ class RelayBroker {
             state.finalText = cleanFinalText(report);
             continue;
           }
-          return this.finishStepSnapshot(state, report, signal);
+          return await this.finishStepSnapshot(state, report, signal);
         }
 
         const fallbackReport = state.lastTurnId ? runtime.controller.report(state.threadId, state.lastTurnId) : null;
-        if (fallbackReport) return this.finishStepSnapshot(state, fallbackReport, signal);
+        if (fallbackReport) return await this.finishStepSnapshot(state, fallbackReport, signal);
         return this.idleSnapshot(state, cwd);
       } catch (err) {
         // Only treat errors as cancellation when the signal was actually aborted
@@ -1601,10 +1609,15 @@ class RelayBroker {
     return out;
   }
 
-  finishStepSnapshot(state, report, signal) {
-    this.drainBlockingQuestions(state.sessionId);
+  async finishStepSnapshot(state, report, signal) {
+    const generation = state.generation;
     if (signal?.aborted || state.abortRequested) {
       return this.finishAbortedStep(state, report?.turn_id || state.lastTurnId);
+    }
+    const answered = await this.drainBlockingQuestions(state.sessionId, report.turn_id || state.activeTurnId || state.lastTurnId, signal);
+    this.assertGeneration(state, generation, signal);
+    if (answered) {
+      report = state.runtime.controller.report(state.threadId, report.turn_id);
     }
     if (report.status === 'inProgress' || report.status === 'waitingForInput') {
       state.phase = 'running';

@@ -985,6 +985,7 @@ class AppServerClient {
     this.disposed = false;
     this.nextId = 1;
     this.pending = new Map(); // id -> {resolve, reject, timer, proc}
+    this.responseWrites = new Set(); // process invalidation callbacks for question response writes
     this.listeners = new Set();
   }
 
@@ -1010,6 +1011,7 @@ class AppServerClient {
       windowsHide: true,
       detached: process.platform !== 'win32',
     });
+    for (const cancel of this.responseWrites) cancel();
     this.proc = proc;
     this.generation += 1;
     const myGen = this.generation;
@@ -1019,6 +1021,7 @@ class AppServerClient {
       if (this.proc !== proc || this.generation !== myGen) return;
       this.ready = false;
       this.proc = null;
+      for (const cancel of this.responseWrites) cancel();
       for (const [id, p] of this.pending) {
         if (p.proc === proc) {
           clearTimeout(p.timer);
@@ -1169,6 +1172,49 @@ class AppServerClient {
     } catch {}
     return false;
   }
+
+  // Questions require write completion; approvals and terminal cleanup keep using respondTo.
+  respondToConfirmed(proc, id, result, generation, signals = [], onWriteSettled) {
+    return new Promise((resolve, reject) => {
+      let confirmed = false;
+      let writeSettled = false;
+      let timer;
+      const current = () => this.proc === proc && this.generation === generation && !this.disposed
+        && proc?.stdin?.writable && proc.exitCode === null && !proc.killed;
+      const closed = () => new Error('Codex process restarted or closed; cannot confirm question answer delivery');
+      const confirm = (err) => {
+        if (confirmed) return;
+        confirmed = true;
+        clearTimeout(timer);
+        for (const signal of signals) signal?.removeEventListener('abort', cancel);
+        if (err) reject(err);
+        else if (!current()) reject(closed());
+        else resolve(true);
+      };
+      const settleWrite = (err) => {
+        if (writeSettled) return;
+        writeSettled = true;
+        this.responseWrites.delete(invalidate);
+        onWriteSettled?.(!err && current());
+        confirm(err);
+      };
+      const invalidate = () => settleWrite(closed());
+      // Cancelling confirmation cannot retract bytes already queued on stdin.
+      const cancel = () => confirm(closed());
+      if (!current() || signals.some((signal) => signal?.aborted)) { invalidate(); return; }
+      this.responseWrites.add(invalidate);
+      for (const signal of signals) signal?.addEventListener('abort', cancel, { once: true });
+      timer = setTimeout(() => confirm(new Error('Codex question answer delivery timed out before write confirmation')), 6000);
+      timer.unref?.();
+      const writeFailed = (err) => settleWrite(new Error(`Codex question answer delivery failed: ${String(err?.message || err)}`, { cause: err }));
+      try {
+        proc.stdin.write(JSON.stringify({ id, result }) + '\n', (err) => {
+          if (err) writeFailed(err);
+          else settleWrite();
+        });
+      } catch (err) { writeFailed(err); }
+    });
+  }
   respondErrorTo(proc, id, code, message) {
     if (this.proc !== proc || this.disposed) return false;
     try {
@@ -1193,6 +1239,7 @@ class AppServerClient {
 
   dispose() {
     this.disposed = true;
+    for (const cancel of this.responseWrites) cancel();
     const proc = this.proc;
     this.ready = false;
     this.proc = null;
@@ -1723,7 +1770,7 @@ class Controller {
     for (const [rid, r] of this.requests) {
       if (r.threadId === threadId && (!turnId || r.turnId === turnId)) {
         // Tell Codex cleanly with empty answers so its side is unblocked too (only if process still alive).
-        this.client.respondTo(r.proc, r.rawId, { answers: {} });
+        if (!r.answering && !r.answerSent) this.client.respondTo(r.proc, r.rawId, { answers: {} });
         this.requests.delete(rid);
       }
     }
@@ -2342,10 +2389,16 @@ class Controller {
     return lossless(out);
   }
 
-  respond(requestId, answers) {
+  respond(requestId, answers, signal) {
     const entry = this.requests.get(requestId);
     if (!entry) throw new Error(`unknown or already answered request_id: ${requestId}`);
     if (!answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Error('answers must be a plain object');
+    const prototype = Object.getPrototypeOf(answers);
+    const constructor = prototype && Object.getOwnPropertyDescriptor(prototype, 'constructor')?.value;
+    if (prototype !== null && (Object.getPrototypeOf(prototype) !== null || typeof constructor !== 'function'
+      || Function.prototype.toString.call(constructor) !== Function.prototype.toString.call(Object))) {
+      throw new Error('answers must be a plain object');
+    }
     const questions = Array.isArray(entry.params?.questions) ? entry.params.questions : [];
     const allowedIds = questions.map((q) => q.id);
     for (const key of Object.keys(answers)) {
@@ -2360,7 +2413,7 @@ class Controller {
       if (typeof raw === 'string') list = [raw];
       else if (Array.isArray(raw) && raw.every((v) => typeof v === 'string')) list = raw.slice();
       else throw new Error(`invalid answer type for question: ${q.id}`);
-      if (!list.length) throw new Error(`empty answer for question: ${q.id}`);
+      if (!list.length || list.some((v) => !v.length)) throw new Error(`empty answer for question: ${q.id}`);
       const options = Array.isArray(q.options) ? q.options.filter((o) => o && typeof o.label === 'string') : [];
       if (options.length && !q.isOther) {
         if (list.length !== 1) throw new Error(`question ${q.id} requires exactly one option label`);
@@ -2368,10 +2421,53 @@ class Controller {
       }
       out[q.id] = { answers: list };
     }
-    const sent = this.client.respondTo(entry.proc, entry.rawId, { answers: out });
-    if (!sent) throw new Error('Codex process restarted or closed; cannot deliver answer to old request');
-    this.requests.delete(requestId);
-    return entry.threadId;
+    return this.deliverQuestionAnswers(requestId, entry, out, signal);
+  }
+
+  // Relay questions receive no fabricated human answer; the caller must bind the live thread and turn.
+  respondEmpty(requestId, expectedThreadId, expectedTurnId, signal) {
+    const entry = this.requests.get(requestId);
+    if (!entry) throw new Error(`unknown or already answered request_id: ${requestId}`);
+    if (!expectedThreadId || !expectedTurnId || entry.threadId !== expectedThreadId || entry.turnId !== expectedTurnId) {
+      throw new Error('question does not belong to the expected thread and turn');
+    }
+    return this.deliverQuestionAnswers(requestId, entry, {}, signal);
+  }
+
+  deliverQuestionAnswers(requestId, entry, answers, signal) {
+    const s = this.threads.get(entry.threadId);
+    const current = () => {
+      if (this.lifetimeCtrl.signal.aborted || signal?.aborted || this.client.disposed || this.client.proc !== entry.proc
+        || this.client.generation !== entry.gen || !entry.proc?.stdin?.writable || entry.proc.killed || entry.proc.exitCode !== null) {
+        throw new Error('Codex process restarted or closed; cannot deliver answer to old request');
+      }
+      if (this.requests.get(requestId) !== entry || this.threads.get(entry.threadId) !== s
+        || entry.method !== 'item/tool/requestUserInput' || !this.isThreadLoaded(s) || s.status !== 'inProgress'
+        || !entry.turnId || s.turnId !== entry.turnId || s.activeTurnId !== entry.turnId) {
+        throw new Error('question request is stale or its turn is no longer active');
+      }
+    };
+    current();
+    if (entry.answering) throw new Error(`answer delivery already in progress for request_id: ${requestId}`);
+    if (entry.answerSent) throw new Error(`answer already written for request_id: ${requestId}`);
+    entry.answering = true;
+    return (async () => {
+      let delivery;
+      try {
+        delivery = this.client.respondToConfirmed(entry.proc, entry.rawId, { answers }, entry.gen, [this.lifetimeCtrl.signal, signal], (written) => {
+          entry.answering = false;
+          if (written) entry.answerSent = true;
+        });
+      } catch (err) { entry.answering = false; throw err; }
+      const sent = await delivery;
+      if (!sent) {
+        entry.answering = false;
+        throw new Error('Codex process restarted or closed; cannot deliver answer to old request');
+      }
+      current();
+      this.requests.delete(requestId);
+      return entry.threadId;
+    })();
   }
 
   // -------------------------------------------------------------------------
@@ -2413,6 +2509,7 @@ class Controller {
       this.requests.set(requestId, {
         rawId,
         proc,
+        gen,
         threadId: tid,
         turnId,
         method,
@@ -3010,7 +3107,7 @@ function apply(ctx, rawConfig) {
         },
       },
       async run(args, exec) {
-        const tid = controller.respond(args.request_id, args.answers);
+        const tid = await controller.respond(args.request_id, args.answers, exec.signal);
         if ((args.wait_seconds ?? 0) > 0) await controller.waitForTurn(tid, null, args.wait_seconds, exec.signal);
         return controller.report(tid);
       },

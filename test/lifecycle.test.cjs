@@ -11,6 +11,19 @@ async function start(h, task = {}, tid) {
   await h.controller.waitForTurn(tid, turn, 2);
   return h.controller.report(tid, turn);
 }
+function questionHarness(t) {
+  const f = fixture();
+  // Exercise Controller questions independently of plugin configuration and the caller's environment.
+  const config = { workspaceRoots: [f.cwd], sandbox: 'workspace-write', networkAccess: true };
+  const client = new AppServerClient({ launcher: process.execPath, fixedVersion: '0.179.0', defaultCwd: f.cwd,
+    prefixArgs: [path.join(__dirname, 'mock-app-server.cjs')], env: f.workerEnv });
+  const controller = new Controller({ config, client });
+  t.after(() => { controller.dispose(); client.dispose(); });
+  return { ...f, controller, client, transcript() {
+    const file = path.join(f.codexHome, 'rpc.jsonl');
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse) : [];
+  } };
+}
 function noInjectedFields(value) {
   if (!value || typeof value !== 'object') return;
   for (const [k, v] of Object.entries(value)) {
@@ -63,7 +76,7 @@ test('turn/start failure retains prior turn output and the thread remains usable
 });
 
 test('failed turn reports its error, clears pending questions and can continue', async t => {
-  const h = harness(t);
+  const h = questionHarness(t);
   const first = await start(h, { mode: 'failed' });
   await until(() => h.controller.report(first.thread_id).status === 'failed', 'failed completion');
   const failed = h.controller.report(first.thread_id);
@@ -148,7 +161,7 @@ test('concurrent resume calls are deduplicated; steer and interrupt act on the a
 });
 
 test('questions preserve metadata, validate the entire answer set and redact secret replies', async t => {
-  const h = harness(t);
+  const h = questionHarness(t);
   const questions = [
     { id: 'choice', header: 'Choose', question: 'Which?', options: [{ label: 'Exact label', description: 'option detail' }], isOther: false, isSecret: false },
     { id: 'secret', header: 'Secret', question: 'Synthetic value?', options: [], isOther: true, isSecret: true },
@@ -158,14 +171,19 @@ test('questions preserve metadata, validate the entire answer set and redact sec
   const pending = result.pending_requests[0];
   assert.equal(pending.is_blocking, true);
   assert.deepEqual(plain(pending.questions), questions);
+  assert.throws(() => h.controller.respond(pending.request_id, {}), /missing answer/);
   for (const answers of [
+    null, [], new Date(), Object.assign(Object.create({ inherited: true }), { choice: 'Exact label', secret: 'value' }),
+    Object.assign(Object.create(Object.create(null)), { choice: 'Exact label', secret: 'value' }),
     { choice: 'Exact label' }, { choice: 'wrong', secret: 'synthetic-secret' },
     { choice: ['Exact label', 'another'], secret: 'synthetic-secret' },
     { choice: 'Exact label', secret: 123 }, { choice: 'Exact label', secret: [] },
+    { choice: 'Exact label', secret: '' },
     { choice: 'Exact label', secret: 'synthetic-secret', unknown: 'extra' },
+    ...['__proto__', 'constructor', 'prototype'].map((key) => JSON.parse(`{"choice":"Exact label","secret":"value","${key}":"extra"}`)),
   ]) assert.throws(() => h.controller.respond(pending.request_id, answers));
   assert.equal(h.controller.pendingFor(result.thread_id).length, 1);
-  h.controller.respond(pending.request_id, { choice: 'Exact label', secret: 'synthetic-secret' });
+  await h.controller.respond(pending.request_id, { choice: 'Exact label', secret: 'synthetic-secret' });
   assert.throws(() => h.controller.respond(pending.request_id, {}), /already answered/);
   await h.controller.waitForTurn(result.thread_id, result.turn_id, 2);
   const final = h.controller.report(result.thread_id);
@@ -175,8 +193,81 @@ test('questions preserve metadata, validate the entire answer set and redact sec
   assert.ok(!JSON.stringify(h.transcript()).includes('synthetic-secret'));
 });
 
+test('automatic empty answers require the expected live question and are delivered exactly once', async t => {
+  const h = questionHarness(t);
+  const result = await start(h, { mode: 'question', questions: [{ id: 'q', question: 'Choose', options: [{ label: 'Exact label' }] }] });
+  const requestId = result.pending_requests[0].request_id;
+  assert.throws(() => h.controller.respondEmpty(requestId), /expected thread and turn/);
+  assert.throws(() => h.controller.respondEmpty(requestId, 'other-thread', result.turn_id), /expected thread and turn/);
+  assert.throws(() => h.controller.respondEmpty(requestId, result.thread_id, 'other-turn'), /expected thread and turn/);
+  assert.equal(await h.controller.respondEmpty(requestId, result.thread_id, result.turn_id), result.thread_id);
+  assert.equal(h.controller.pendingFor(result.thread_id).length, 0);
+  assert.throws(() => h.controller.respondEmpty(requestId, result.thread_id, result.turn_id), /already answered/);
+  await h.controller.waitForTurn(result.thread_id, result.turn_id, 2);
+  assert.equal(h.controller.report(result.thread_id).status, 'completed');
+  assert.deepEqual(h.transcript().filter(m => m.result?.answers).map(m => m.result), [{ answers: {} }]);
+});
+
+test('question delivery rejects stale lifecycle state and retains requests after delivery failure', async t => {
+  const h = questionHarness(t);
+  const result = await start(h, { mode: 'question', questions: [{ id: 'q', question: 'Choose', options: [{ label: 'Exact label' }] }] });
+  const requestId = result.pending_requests[0].request_id;
+  const entry = h.controller.requests.get(requestId);
+  const state = h.controller.threads.get(result.thread_id);
+  const automatic = () => h.controller.respondEmpty(requestId, result.thread_id, result.turn_id);
+  const manual = () => h.controller.respond(requestId, { q: 'Exact label' });
+  for (const [target, key, value] of [
+    [entry, 'proc', {}], [entry, 'gen', entry.gen - 1],
+    [h.client, 'disposed', true], [state, 'loaded', false], [state, 'loadedGen', -1],
+    [state, 'turnId', 'new-turn'], [state, 'activeTurnId', 'new-turn'],
+    [state, 'status', 'completed'], [entry, 'method', 'unexpected-method'],
+  ]) {
+    const old = target[key];
+    target[key] = value;
+    try {
+      assert.throws(automatic, /restarted or closed|stale/);
+      assert.throws(manual, /restarted or closed|stale/);
+      assert.equal(h.controller.requests.get(requestId), entry);
+    } finally { target[key] = old; }
+  }
+  for (const [key, value] of [['killed', true], ['exitCode', 0]]) {
+    const old = h.client.proc[key];
+    h.client.proc[key] = value;
+    try {
+      assert.throws(automatic, /restarted or closed/);
+      assert.throws(manual, /restarted or closed/);
+      assert.equal(h.controller.requests.get(requestId), entry);
+    } finally { h.client.proc[key] = old; }
+  }
+  const respondTo = h.client.respondToConfirmed;
+  for (const deliver of [() => false, () => { throw new Error('synthetic answer write failure'); }]) {
+    h.client.respondToConfirmed = deliver;
+    try {
+      await assert.rejects(automatic, /restarted or closed|synthetic answer write failure/);
+      await assert.rejects(manual, /restarted or closed|synthetic answer write failure/);
+      assert.equal(h.controller.requests.get(requestId), entry);
+    } finally { h.client.respondToConfirmed = respondTo; }
+  }
+  assert.deepEqual(h.transcript().filter(m => m.result?.answers), []);
+  h.controller.lifetimeCtrl.abort(new Error('synthetic disposal'));
+  assert.throws(automatic, /restarted or closed/);
+  assert.throws(manual, /restarted or closed/);
+  assert.equal(h.controller.requests.get(requestId), entry);
+  h.controller.dispose();
+  assert.throws(automatic, /unknown or already answered/);
+});
+
+test('manual question answers reject prototype question ids', async t => {
+  const h = questionHarness(t);
+  for (const id of ['__proto__', 'constructor', 'prototype']) {
+    const result = await start(h, { mode: 'question', questions: [{ id, question: 'Synthetic question' }] });
+    assert.throws(() => h.controller.respond(result.pending_requests[0].request_id, JSON.parse(`{"${id}":"value"}`)), /invalid question id/);
+    await h.controller.interruptNow(result.thread_id);
+  }
+});
+
 test('question cleanup on interrupt and stale process answers cannot be sent', async t => {
-  const h = harness(t);
+  const h = questionHarness(t);
   const result = await start(h, { mode: 'question', questions: [{ id: 'q', question: 'q' }] });
   const pending = result.pending_requests[0];
   const entry = h.controller.requests.get(pending.request_id);
