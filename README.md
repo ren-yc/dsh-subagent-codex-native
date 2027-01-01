@@ -97,3 +97,7 @@ node scripts/test.cjs --npm 'C:\absolute\node_modules\npm\bin\npm-cli.js'
 manifest、组合包、自引用加载、locale/icon 与 `engines.dsh` 的字段依据来自本机 DSH 0.3.0-rc.5 随附的 `dsh-doc` 技能、官方包源码与实际校验器：`dsh-agent-preset/skills/dsh-doc/references/{host-plugin,dsh-version,composition-reference}.md`、`dsh-app-boot/src/plugin-compatibility.ts`、`dsh-tools/src/json-schema.ts` 及 Cordis Loader/Include。未添加未经本机规范确认的 DSH 自定义 manifest 字段。
 
 提供英文/中文元数据和原创 SVG 图标，详情页使用 README 回退，省略可选预览图以保持交付体积。插件管理器实际渲染和完整 DSH profile 加载尚未实跑；真实 Codex 仅在隔离环境下完成版本探测、初始化握手与一次最小任务验证，不能替代所有真实登录/沙箱场景。
+
+## License
+
+MIT © 2027 ren-yc. See [LICENSE](LICENSE).
