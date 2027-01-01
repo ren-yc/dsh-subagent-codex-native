@@ -306,60 +306,58 @@ class RelayBroker {
     const sliceSeconds = this.waitSliceMs / 1000;
     return new Promise((resolve) => {
       let settled = false;
+      let timer;
       const finish = () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearInterval(loopTimer);
         state.wakeWaiters.delete(onWake);
-        signal?.removeEventListener('abort', onAbort);
         resolve();
       };
       const onWake = () => {
-        // Give the loop one tick to persist new inbox input before adapter reads it.
         setTimeout(finish, 50).unref?.();
       };
       const onAbort = () => {
         void this.abortChild(state.sessionId, 'relay tool signal aborted');
         finish();
       };
-      // Listen on the session inbox by polling at 100ms so newly spliced
-      // lead messages wake the slice without waiting the full timeout.
-      const inboxTimer = setInterval(() => {
+      // Poll session log seq watermark for newly spliced next-step inbox items
+      // so a new lead message wakes this slice without waiting the full timeout.
+      let baselineSeq = state.inboxWatermarkSeq || 0;
+      try {
+        const session = this.sessionOf(state.sessionId);
+        if (session) baselineSeq = Math.max(baselineSeq, Number(session.seq) || 0);
+      } catch {}
+      const loopTimer = setInterval(() => {
         try {
           const session = this.sessionOf(state.sessionId);
-          const pendingNextStep = session ? (this.inboxMessageCount(session) ?? -1) : -1;
-          if (pendingNextStep > (state.lastInboxCount || 0)) {
-            state.lastInboxCount = pendingNextStep;
+          if (!session || typeof session.ownEvents !== 'function') return;
+          const events = session.ownEvents();
+          let found = false;
+          for (let i = events.length - 1; i >= 0; i -= 1) {
+            const ev = events[i];
+            if (!ev || (Number(ev.seq) || 0) <= baselineSeq) break;
+            if (ev.type === 'agent/inbox/spliced' && ev.data?.target === 'next-step'
+              && Array.isArray(ev.data.inserted) && ev.data.inserted.length > 0) {
+              const kind = ev.data.inserted[0]?.source?.kind;
+              if (kind === undefined || kind === 'user' || kind === 'agent-message') found = true;
+            }
+          }
+          if (found) {
+            state.inboxWatermarkSeq = Number(session.seq) || baselineSeq;
             onWake();
           }
         } catch {}
       }, 100);
-      inboxTimer.unref?.();
-      const finishWithCleanup = () => { clearInterval(inboxTimer); finish(); };
-      const timer = setTimeout(finishWithCleanup, Math.max(1, this.waitSliceMs));
+      loopTimer.unref?.();
+      timer = setTimeout(finish, Math.max(1, this.waitSliceMs));
       timer.unref?.();
       state.wakeWaiters.add(onWake);
-      if (signal?.aborted) { clearInterval(inboxTimer); onAbort(); return; }
-      signal?.addEventListener('abort', () => { clearInterval(inboxTimer); onAbort(); }, { once: true });
-      controller.waitForTurn(state.threadId, turnId, sliceSeconds, signal).then(() => { clearInterval(inboxTimer); finish(); }, () => { clearInterval(inboxTimer); finish(); });
+      if (signal?.aborted) { onAbort(); return; }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      controller.waitForTurn(state.threadId, turnId, sliceSeconds, signal).then(finish, finish);
     });
-  }
-
-  inboxMessageCount(session) {
-    try {
-      const events = typeof session.ownEvents === 'function' ? session.ownEvents() : [];
-      let count = 0;
-      for (const ev of events) {
-        if (ev.type !== 'agent/inbox/spliced' || ev.data?.target !== 'next-step') continue;
-        const start = ev.data.start || 0;
-        const removed = ev.data.removedCount || 0;
-        const inserted = Array.isArray(ev.data.inserted) ? ev.data.inserted.length : 0;
-        count = Math.max(0, count - removed) + inserted;
-      }
-      return count;
-    } catch {
-      return -1;
-    }
   }
 
   async abortChild(sessionId, reason) {
