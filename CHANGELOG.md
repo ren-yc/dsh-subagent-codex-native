@@ -1,0 +1,13 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+## [Unreleased]
+
+## [0.1.0] - 2027-01-01
+
+### Added
+
+- Initial release: DSH Host plugin providing resumable, interactive native Codex app-server subagents with six tools (`codex_run`, `codex_wait`, `codex_steer`, `codex_interrupt`, `codex_respond`, `codex_status`).
+- Deterministic local approval on DSH 0.3 with zero LLM approval calls, and on-request auxiliary-model approval on DSH 0.4.
+- Built-in isolated test suite runnable with `node scripts/test.cjs`.

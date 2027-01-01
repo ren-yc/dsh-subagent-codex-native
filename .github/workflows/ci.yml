@@ -1,0 +1,47 @@
+# Quality gate for pushes to master and pull requests.
+# Runs the zero-dependency test suite and asserts the exact npm package file list.
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install (npm ci)
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Check packed files
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/test.cjs --npm "$(npm root -g)/npm/bin/npm-cli.js"

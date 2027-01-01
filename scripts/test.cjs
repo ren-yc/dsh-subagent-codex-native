@@ -46,7 +46,7 @@ const env = {
 };
 let status = 1;
 try {
-  for (const name of ['index.cjs', 'test', 'scripts', 'package.json', 'cordis.patch.yml', 'locale', 'icon.svg', 'README.md']) {
+  for (const name of ['index.cjs', 'test', 'scripts', 'package.json', 'cordis.patch.yml', 'locale', 'icon.svg', 'README.md', 'README.zh.md']) {
     const from = path.join(root, name);
     if (fs.existsSync(from)) fs.cpSync(from, path.join(suite, name), { recursive: true });
   }
@@ -71,7 +71,7 @@ try {
     const packed = Array.isArray(packReport) ? packReport : Object.values(packReport || {});
     if (packed.length !== 1 || !Array.isArray(packed[0]?.files)) throw new Error('Expected exactly one package with a file list');
     const paths = new Set(packed[0].files.map(f => f.path));
-    const required = ['package.json', 'index.cjs', 'cordis.patch.yml', 'README.md', 'icon.svg', 'locale/en.json', 'locale/zh.json', ...scripts.map(p => path.relative(suite, p).split(path.sep).join('/'))];
+    const required = ['package.json', 'index.cjs', 'cordis.patch.yml', 'README.md', 'README.zh.md', 'icon.svg', 'locale/en.json', 'locale/zh.json', ...scripts.map(p => path.relative(suite, p).split(path.sep).join('/'))];
     for (const file of required) if (!paths.has(file)) throw new Error('Missing packed file: ' + file);
     for (const file of paths) if (!required.includes(file)) throw new Error('Unexpected packed file: ' + file);
     process.stdout.write('Package: ' + paths.size + ' expected files; npm pack --dry-run --offline --ignore-scripts passed\n');
