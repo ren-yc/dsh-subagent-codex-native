@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Repository collaboration guide, Node-based forbidden-reference scanner, Git hook installers, and text-encoding checks.
+
 ## [0.1.0] - 2027-01-01
 
 ### Added

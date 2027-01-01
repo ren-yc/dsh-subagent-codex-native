@@ -108,6 +108,9 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Check forbidden references
+        run: node scripts/forbidden-refs.cjs --tree
+
       - name: Check packed files
         shell: bash
         run: |

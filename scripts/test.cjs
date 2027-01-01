@@ -46,7 +46,7 @@ const env = {
 };
 let status = 1;
 try {
-  for (const name of ['index.cjs', 'relay', 'test', 'scripts', 'package.json', 'cordis.patch.yml', 'locale', 'icon.svg', 'README.md', 'README.zh.md']) {
+  for (const name of ['index.cjs', 'relay', 'test', 'scripts', 'package.json', 'cordis.patch.yml', 'locale', 'icon.svg', 'README.md', 'README.zh.md', 'AGENTS.md', '.editorconfig', '.gitattributes', '.gitignore']) {
     const from = path.join(root, name);
     if (fs.existsSync(from)) fs.cpSync(from, path.join(suite, name), { recursive: true });
   }

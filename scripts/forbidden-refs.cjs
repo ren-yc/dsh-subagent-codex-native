@@ -1,0 +1,367 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * Forbidden-reference scanner.
+ *
+ * Rejects pointers to external one-off material (entry codes, external plan
+ * filenames, chapter pointers, batch numbers) in repository comments, docs
+ * and commit messages. Comments should explain cause and failure mode;
+ * commit messages should describe behavior changes.
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+
+const ALLOW_MARKER = 'allow-plan-ref';
+
+const RULES = [
+  ['组合编号', /【\s*\d+\s*[·・]\s*[A-Z]?\d+\s*】/],
+  ['归因词+编号', /(?:复核|审查报告|审计|排期|缺陷)\s*[【#]?\s*(?:[A-Z]{1,2}\d+(?:[-–—·]\d+)?|[A-Z]{1,2}-?\d{1,3}|#?\d{1,4})(?!\d)(?!\s*[次条个轮遍张年月日处项])/],
+  ['条目码', /(?<![A-Za-z0-9_])[A-Z]{1,2}[-–—·]?\d{1,2}(?![A-Za-z0-9_])/],
+  ['字母码+冒号', /(?<![A-Za-z0-9_])[A-Z]\d{1,2}\s*[：:]/],
+  ['计划产物路径', /(?:IMPLEMENTATION-)?PLAN-[A-Z0-9]|TODO-[A-Z0-9]|_tmp_|_review\/|plan-sess_|(?:^|[\\/])[A-Za-z0-9._-]*-plan\.md/],
+  ['流水号批次', /第\s*[0-9一二三四五六七八九十]+\s*批/],
+  ['章节引用', /(?<!文档 )(?<!文档)\s*§\s*\d+(?:\.\d+)*/],
+  ['计划指涉', /见计划|计划里|计划中(?=确认|记载|写明|说明|指出|列出|提到)|与计划(?=经|预判|一致|实测|核对|相符|评估|判定|量化|确认)|计划豁免|计划预判/],
+];
+
+const EXEMPT = [
+  /UTF-\d+/gi,
+  /RFC\s*\d+/gi,
+  /\bsha\d+\b/gi,
+  /\bC0\b/gi,
+  /\bC1\b/gi,
+  /\bMD5\b/gi,
+  /\bMP[34]\b/gi,
+  /\bES6\b/gi,
+  /\b[0-9A-F]{2}(?:\s+[0-9A-F]{2})+\b/gi,
+  /\b(?:LE|BE)\d{1,2}\b/gi,
+  /\bV[1-4]\b/gi,
+  /\bAES\b/gi,
+  /\bHMAC\b/gi,
+  /\bSHA\d*\b/gi,
+  /\bPBKDF2\b/gi,
+];
+
+const TEXT_SUFFIXES = new Set([
+  '.cjs', '.js', '.mjs', '.md', '.yml', '.yaml', '.toml', '.ps1', '.sh',
+  '.css', '.html',
+]);
+
+function isTextPath(filePath) {
+  if (path.basename(filePath) === '.editorconfig') return true;
+  return TEXT_SUFFIXES.has(path.extname(filePath).toLowerCase());
+}
+
+function looksLikeProse(line) {
+  const stripped = line.trimStart();
+  if (stripped.startsWith('#') || stripped.startsWith('//') || stripped.startsWith('*')
+    || stripped.startsWith('/*') || stripped.startsWith('<!--') || stripped.startsWith(';;')) {
+    return true;
+  }
+  return /[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/.test(line);
+}
+
+function collectHits(filePath, lineNumber, text, { prose = true } = {}) {
+  if (text.includes(ALLOW_MARKER)) return [];
+  let stripped = text;
+  for (const pattern of EXEMPT) stripped = stripped.replace(pattern, ' ');
+  const isMarkdown = filePath.toLowerCase().endsWith('.md');
+  const matched = [];
+  for (const [rule, pattern] of RULES) {
+    if (rule === '字母码+冒号' && !prose) continue;
+    if (rule === '章节引用' && isMarkdown) continue;
+    if (pattern.test(stripped)) matched.push(rule);
+  }
+  if (!matched.length) return [];
+  return [{ path: filePath, line: lineNumber, rule: matched.join('+'), text: text.trim() }];
+}
+
+function extractJsComments(source) {
+  const segments = [];
+  let index = 0;
+  let line = 1;
+  let buffer = '';
+  let bufferLine = 1;
+  let mode = 'code';
+  const flush = () => {
+    if (buffer.trim()) segments.push({ line: bufferLine, text: buffer });
+    buffer = '';
+  };
+  while (index < source.length) {
+    const ch = source[index];
+    const next = source[index + 1];
+    if (mode === 'code') {
+      if (ch === '/' && next === '/') {
+        mode = 'line';
+        bufferLine = line;
+        index += 2;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        mode = 'block';
+        bufferLine = line;
+        index += 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        const quote = ch;
+        index += 1;
+        while (index < source.length) {
+          if (source[index] === '\\') {
+            index += 2;
+            continue;
+          }
+          if (source[index] === quote) {
+            index += 1;
+            break;
+          }
+          if (source[index] === '\n') line += 1;
+          index += 1;
+        }
+        continue;
+      }
+      if (ch === '\n') line += 1;
+      index += 1;
+      continue;
+    }
+    if (mode === 'line') {
+      if (ch === '\n') {
+        flush();
+        mode = 'code';
+        line += 1;
+        index += 1;
+        continue;
+      }
+      buffer += ch;
+      index += 1;
+      continue;
+    }
+    if (ch === '*' && next === '/') {
+      flush();
+      mode = 'code';
+      index += 2;
+      continue;
+    }
+    if (ch === '\n') {
+      flush();
+      line += 1;
+      bufferLine = line;
+      index += 1;
+      continue;
+    }
+    buffer += ch;
+    index += 1;
+  }
+  if (mode !== 'code') flush();
+  return segments;
+}
+
+function extractMarkdownLines(source) {
+  const segments = [];
+  let fence;
+  for (let i = 0; i < source.length; i += 1) {
+    const line = source[i];
+    const match = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+    if (match) {
+      const marker = match[1][0];
+      if (!fence) fence = marker;
+      else if (fence === marker) fence = undefined;
+      continue;
+    }
+    if (!fence) segments.push({ line: i + 1, text: line });
+  }
+  return segments;
+}
+
+function extractHashComments(source) {
+  const segments = [];
+  for (let i = 0; i < source.length; i += 1) {
+    const trimmed = source[i].trimStart();
+    if (trimmed.startsWith('#') || trimmed.startsWith(';')) {
+      segments.push({ line: i + 1, text: source[i] });
+    }
+  }
+  return segments;
+}
+
+function scanSource(filePath, source) {
+  const lines = source.split(/\r?\n/);
+  const suffix = path.extname(filePath).toLowerCase();
+  let segments;
+  if (suffix === '.cjs' || suffix === '.js' || suffix === '.mjs') {
+    segments = extractJsComments(source);
+  } else if (suffix === '.md') {
+    segments = extractMarkdownLines(lines);
+  } else if (isTextPath(filePath)) {
+    segments = extractHashComments(lines);
+  } else {
+    segments = [];
+  }
+  const hits = [];
+  for (const segment of segments) hits.push(...collectHits(filePath, segment.line, segment.text));
+  return hits;
+}
+
+function scanText(filePath, text) {
+  const hits = [];
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    hits.push(...collectHits(filePath, i + 1, lines[i], { prose: looksLikeProse(lines[i]) }));
+  }
+  return hits;
+}
+
+function stripGitCommentary(message) {
+  const lines = [];
+  for (const line of message.split(/\r?\n/)) {
+    if (/^# -{8,} >8 -{8,}$/.test(line)) break;
+    if (line.trimStart().startsWith('#')) continue;
+    lines.push(line);
+  }
+  return lines.join('\n');
+}
+
+function scanCommitMessage(message) {
+  return scanText('<commit-message>', stripGitCommentary(message));
+}
+
+class ScanFailure extends Error {}
+
+function git(args) {
+  try {
+    return execFileSync('git', args, {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    const detail = err && err.stderr ? String(err.stderr).trim() : String(err && err.message || err);
+    throw new ScanFailure(detail);
+  }
+}
+
+function repoRoot() {
+  try {
+    return git(['rev-parse', '--show-toplevel']).trim();
+  } catch (err) {
+    throw new ScanFailure(`cannot locate repository root: ${err.message}`);
+  }
+}
+
+function scanTree() {
+  const root = repoRoot();
+  const files = git(['ls-files', '-z']).split('\0').filter(Boolean);
+  const hits = [];
+  for (const rel of files) {
+    if (!isTextPath(rel)) continue;
+    let source;
+    try {
+      source = fs.readFileSync(path.join(root, rel), 'utf8');
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      throw new ScanFailure(`cannot read ${rel}: ${err.message}`);
+    }
+    hits.push(...scanSource(rel, source));
+  }
+  return hits;
+}
+
+function scanStaged() {
+  const files = git(['diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z']).split('\0').filter(Boolean);
+  const hits = [];
+  for (const rel of files) {
+    if (!isTextPath(rel)) continue;
+    const source = git(['show', `:${rel}`]);
+    hits.push(...scanSource(rel, source));
+  }
+  return hits;
+}
+
+function formatHits(hits) {
+  return hits.map((hit) => `  ${hit.path}:${hit.line} [${hit.rule}] ${hit.text.slice(0, 160)}`).join('\n');
+}
+
+function usage() {
+  return [
+    'Usage: node scripts/forbidden-refs.cjs [--tree | --message-file <path>]',
+    '',
+    '  no mode           scan staged changes',
+    '  --tree            scan all tracked text files',
+    '  --message-file    scan a commit message file',
+    '',
+    'Exit codes: 0 clean, 1 hits, 2 scan did not run.',
+  ].join('\n');
+}
+
+function main(argv) {
+  let tree = false;
+  let messageFile;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--tree') {
+      tree = true;
+    } else if (arg === '--message-file') {
+      messageFile = argv[i + 1];
+      i += 1;
+      if (!messageFile) {
+        process.stderr.write('forbidden-refs: --message-file requires a path\n');
+        return 2;
+      }
+    } else if (arg === '--help' || arg === '-h') {
+      process.stdout.write(usage() + '\n');
+      return 0;
+    } else {
+      process.stderr.write(`forbidden-refs: unknown argument ${arg}\n${usage()}\n`);
+      return 2;
+    }
+  }
+  if (tree && messageFile) {
+    process.stderr.write('forbidden-refs: choose either --tree or --message-file\n');
+    return 2;
+  }
+  let hits;
+  try {
+    if (messageFile) {
+      let text;
+      try {
+        text = fs.readFileSync(messageFile, 'utf8');
+      } catch (err) {
+        throw new ScanFailure(`cannot read message file: ${err.message}`);
+      }
+      hits = scanCommitMessage(text);
+    } else if (tree) {
+      hits = scanTree();
+    } else {
+      hits = scanStaged();
+    }
+  } catch (err) {
+    process.stderr.write(`forbidden-refs: scan failed: ${err.message}\n`);
+    return 2;
+  }
+  if (hits.length) {
+    process.stderr.write(`发现 ${hits.length} 处编号引用：\n${formatHits(hits)}\n`);
+    process.stderr.write('请改写成原因、失败模式与仓库内可搜索的回归位置；确需保留时在同一行加 allow-plan-ref 并说明理由。\n');
+    return 1;
+  }
+  process.stdout.write('未发现编号引用\n');
+  return 0;
+}
+
+module.exports = {
+  ALLOW_MARKER,
+  RULES,
+  collectHits,
+  scanSource,
+  scanText,
+  scanCommitMessage,
+  stripGitCommentary,
+  formatHits,
+  main,
+};
+
+if (require.main === module) {
+  process.exitCode = main(process.argv.slice(2));
+}
