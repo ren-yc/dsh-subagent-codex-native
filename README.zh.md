@@ -1,5 +1,9 @@
 # dsh-subagent-codex-native
 
+[![CI](https://github.com/ren-yc/dsh-subagent-codex-native/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/ren-yc/dsh-subagent-codex-native/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/dsh-subagent-codex-native.svg)](https://www.npmjs.com/package/dsh-subagent-codex-native)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933.svg)](https://nodejs.org/)
+
 [English](https://github.com/ren-yc/dsh-subagent-codex-native/blob/master/README.md)
 
 DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提供可续跑、可交互的原生编程子代理。包名为 `dsh-subagent-codex-native`，插件名为 `subagent-codex-native`。零 npm 依赖，无需构建，仅使用 Node.js 内置模块。
@@ -20,7 +24,7 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 
 ## 安装
 
-通过 DSH 插件管理器从本地目录安装：在 **Plugins → Add plugin** 中选择本项目目录，或由 Host 的 `plugin_manager` 使用 `install_bundle` 指向该目录的绝对路径。安装会修改 DSH profile，需要明确授权；本工程不自动安装插件或修改 profile。
+通过 DSH 插件管理器从 npm 安装：在 **Plugins → Add plugin** 中输入 `dsh-subagent-codex-native`，或由 Host 的 `plugin_manager` 使用 `install_bundle` 并将 target 设为 `dsh-subagent-codex-native`。安装本地检出时，改用 **Plugins → Add plugin** 选择本项目目录，或将绝对目录路径传给 `install_bundle`。安装会修改 DSH profile，需要明确授权；本工程不自动安装插件或修改 profile。
 
 安装后建议为插件行显式配置，因为配置覆盖会替换整个 `config` 对象：
 
@@ -56,7 +60,7 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 | `codex_respond` | 按 `request_id` 回答待回答请求，答案按问题 id 提供 |
 | `codex_status` | 查询线程状态、最近输出、待回答问题和审批模式 |
 
-`codex_run` 默认等待 45 秒（`wait_seconds`）后返回状态快照。返回 `inProgress` 时可继续 `codex_wait`、`codex_steer` 或 `codex_interrupt`；返回 `waitingForInput` 时需通过 `codex_respond` 按 id 提供完整回答（选项题必须使用精确 label，secret 回答不会回显）。保存 `thread_id` 可在重启后继续已持久化的线程；持久化由 Codex 自身管理，尚未产生持久化 turn 的线程可能无法恢复。
+`codex_run` 默认等待 45 秒（`wait_seconds`）后返回状态快照。返回 `inProgress` 时可继续 `codex_wait`、`codex_steer` 或 `codex_interrupt`；返回 `waitingForInput` 时需通过 `codex_respond` 按 id 提供完整回答（选项题必须使用精确 label，`isOther` 为 true 时除外；secret 回答不会回显）。保存 `thread_id` 可在重启后继续已持久化的线程；持久化由 Codex 自身管理，尚未产生持久化 turn 的线程可能无法恢复。
 
 ## 测试
 

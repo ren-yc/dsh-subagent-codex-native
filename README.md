@@ -1,5 +1,9 @@
 # dsh-subagent-codex-native
 
+[![CI](https://github.com/ren-yc/dsh-subagent-codex-native/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/ren-yc/dsh-subagent-codex-native/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/dsh-subagent-codex-native.svg)](https://www.npmjs.com/package/dsh-subagent-codex-native)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933.svg)](https://nodejs.org/)
+
 [简体中文](https://github.com/ren-yc/dsh-subagent-codex-native/blob/master/README.zh.md)
 
 DSH Host plugin providing resumable, interactive native coding subagents through an independent local official Codex CLI `app-server --stdio`. Package `dsh-subagent-codex-native`, plugin name `subagent-codex-native`. Zero npm dependencies, no build step, Node.js built-ins only.
@@ -20,7 +24,7 @@ DSH Host plugin providing resumable, interactive native coding subagents through
 
 ## Installation
 
-Install from a local directory with the DSH plugin manager: **Plugins → Add plugin** and select this project directory, or call the Host `plugin_manager` `install_bundle` with the absolute directory path. Installation modifies the DSH profile and requires explicit authorization; this project does not auto-install or edit profiles.
+Install from npm with the DSH plugin manager: **Plugins → Add plugin** and enter `dsh-subagent-codex-native`, or call the Host `plugin_manager` `install_bundle` with target `dsh-subagent-codex-native`. To install a local checkout instead, use **Plugins → Add plugin** and select this project directory, or pass its absolute directory path to `install_bundle`. Installation modifies the DSH profile and requires explicit authorization; this project does not auto-install or edit profiles.
 
 After installing, configure the plugin row explicitly, since a config override replaces the whole `config` object:
 
@@ -56,7 +60,7 @@ After installing, configure the plugin row explicitly, since a config override r
 | `codex_respond` | Answer a pending request by `request_id`, with answers keyed by question id |
 | `codex_status` | Inspect thread status, latest output, pending questions, and approval mode |
 
-`codex_run` waits up to 45 seconds (`wait_seconds`) and returns a status snapshot. On `inProgress`, follow up with `codex_wait`, `codex_steer`, or `codex_interrupt`; on `waitingForInput`, answer all questions by id via `codex_respond` (option questions require exact labels; secret answers are never echoed).
+`codex_run` waits up to 45 seconds (`wait_seconds`) and returns a status snapshot. On `inProgress`, follow up with `codex_wait`, `codex_steer`, or `codex_interrupt`; on `waitingForInput`, answer all questions by id via `codex_respond` (option questions require the exact option label unless `isOther` is true; secret answers are never echoed).
 
 Save `thread_id` to resume a Codex-persisted thread after restart; persistence is managed by Codex, and a thread that never produced a persisted turn may not resume.
 
