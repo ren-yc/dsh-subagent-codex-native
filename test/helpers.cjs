@@ -27,7 +27,7 @@ function fixture() {
   const outside = path.join(root, 'outside');
   for (const p of [cwd, codexHome, outside]) fs.mkdirSync(p);
   fs.writeFileSync(path.join(cwd, 'hello.txt'), 'fixture');
-  return { root, cwd: fs.realpathSync.native(cwd), codexHome, outside };
+  return { root: fs.realpathSync.native(root), cwd: fs.realpathSync.native(cwd), codexHome, outside };
 }
 function context(services = {}) {
   const tools = new Map(), logs = [], cleanups = [], injections = [];

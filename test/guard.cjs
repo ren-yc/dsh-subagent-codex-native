@@ -6,7 +6,14 @@ const path = require('node:path');
 const { syncBuiltinESMExports } = require('node:module');
 const root = process.env.DSH_TEST_ROOT;
 assert.ok(root && path.isAbsolute(root), 'Use node scripts/test.cjs; direct test execution is forbidden');
-const inside = p => { const r = path.relative(root, path.resolve(p)); return !r.startsWith('..') && !path.isAbsolute(r); };
+const realRoot = fs.realpathSync.native(root);
+const inside = p => {
+  for (const base of [root, realRoot]) {
+    const r = path.relative(base, path.resolve(p));
+    if (!r.startsWith('..') && !path.isAbsolute(r)) return true;
+  }
+  return false;
+};
 for (const p of [process.cwd(), os.homedir(), process.env.CODEX_HOME, process.env.DSH_HOME, os.tmpdir()]) assert.ok(inside(p), 'test environment must be temporary');
 assert.equal(process.env.OPENAI_API_KEY, 'TEST_ONLY_NOT_A_REAL_KEY');
 const deny = () => { throw new Error('Network and listening sockets are forbidden in this test suite'); };
