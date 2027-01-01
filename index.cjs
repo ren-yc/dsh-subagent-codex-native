@@ -230,9 +230,9 @@ function killProcessTree(proc) {
   try { proc.kill('SIGKILL'); } catch {}
 }
 
-function buildCodexChildEnv() {
+function buildCodexChildEnv(source = process.env) {
   const env = {};
-  for (const [k, v] of Object.entries(process.env)) {
+  for (const [k, v] of Object.entries(source)) {
     if (v === undefined) continue;
     const u = k.toUpperCase();
     if (u.startsWith('DSH_') || u.startsWith('CODEX_BRIDGE_')) continue;
@@ -976,6 +976,7 @@ class AppServerClient {
     this.extraArgs = Array.isArray(opts.extraArgs) ? opts.extraArgs : [];
     this.defaultCwd = opts.defaultCwd;
     this.spawnImpl = opts.spawnImpl || null;
+    this.workerEnv = opts.env ? Object.freeze(buildCodexChildEnv(opts.env)) : undefined;
 
     this.proc = null;
     this.generation = 0; // increments on every new child process spawn
@@ -1004,7 +1005,7 @@ class AppServerClient {
     const spawnFn = this.spawnImpl || ((cmd, args, o) => spawn(cmd, args, o));
     const proc = spawnFn(this.launcher, argv, {
       cwd: this.defaultCwd,
-      env: buildCodexChildEnv(),
+      env: this.workerEnv || buildCodexChildEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       detached: process.platform !== 'win32',
@@ -1145,9 +1146,15 @@ class AppServerClient {
     });
   }
 
-  async call(method, params, timeoutMs = 30000, signal) {
+  async call(method, params, timeoutMs = 30000, signal, beforeSend) {
     await this.ensureStarted();
     signal?.throwIfAborted?.();
+    if (beforeSend) {
+      try { beforeSend(method, params); } catch (err) {
+        err.rpcNotSent = true;
+        throw err;
+      }
+    }
     return this.rawRequest(method, params, timeoutMs, signal);
   }
 
@@ -1541,6 +1548,15 @@ class Controller {
     this.auxError = null;
   }
 
+  revokeRelayApprovals(reason) {
+    for (const pa of this.pendingApprovals.values()) {
+      if (pa.resolved) continue;
+      pa.resolved = true;
+      try { pa.abortCtrl.abort(new Error(reason)); } catch {}
+      this.client.respondTo(pa.proc, pa.rawId, approvalDenyPayload(pa.method));
+    }
+  }
+
   hasAuxMode() { return this.auxState === 'ready' || this.auxState === 'broken'; }
   hasAuxApproval() { return this.auxState === 'ready' && Boolean(this.reviewer); }
   auxModeLabel() {
@@ -1794,7 +1810,7 @@ class Controller {
     }
   }
 
-  async startThread({ cwd, model }, exec) {
+  async startThread({ cwd, model, sendGuard }, exec) {
     const realCwd = this.confineCwd(cwd);
     const params = {
       cwd: realCwd,
@@ -1804,7 +1820,7 @@ class Controller {
       config: { sandbox_workspace_write: { network_access: this.config.networkAccess !== false } },
     };
     if (model) params.model = model;
-    const res = await this.client.call('thread/start', params, 30000);
+    const res = await this.client.call('thread/start', params, 30000, undefined, sendGuard);
     const id = res?.thread?.id;
     if (!id) throw new Error('thread/start returned no thread id');
     const s = this.ensureState(id, true);
@@ -1862,7 +1878,7 @@ class Controller {
   }
 
   // Deduplicated, separately-locked resume so codex_wait/steer/interrupt never block behind a long codex_run turn wait.
-  async ensureLoaded(threadId, { cwd, model } = {}, signal) {
+  async ensureLoaded(threadId, { cwd, model, sendGuard } = {}, signal) {
     return acquireKeyedLock(this.loadLocks, threadId, async () => {
       const s = this.ensureState(threadId, true);
       let explicitCwd = null;
@@ -1887,7 +1903,7 @@ class Controller {
 
       let res = null;
       try {
-        res = await this.client.call('thread/resume', params, 30000, signal);
+        res = await this.client.call('thread/resume', params, 30000, signal, sendGuard);
       } catch (err) {
         const msg = String(err?.message || err);
         if (/no rollout found|not found|no such/i.test(msg) && !s.hasRollout) {
@@ -1895,7 +1911,7 @@ class Controller {
         }
         throw err;
       }
-      if (res && typeof res.cwd === 'string') {
+      if ((!sendGuard || !explicitCwd) && res && typeof res.cwd === 'string') {
         try { s.cwd = this.confineCwd(res.cwd); s.cwdKnown = true; } catch {}
       }
       if (res && res.model) s.model = res.model;
@@ -1979,10 +1995,10 @@ class Controller {
   }
 
   // Starts ONE new turn on thread. Holds turnLocks ONLY for load+start RPC (never across wait!).
-  async startTurnForThread(tid, { prompt, model, effort, cwd, signal, clientUserMessageId, timeoutMs = 30000 }, exec) {
+  async startTurnForThread(tid, { prompt, model, effort, cwd, signal, clientUserMessageId, timeoutMs = 30000, sendGuard }, exec) {
     this.attachContext(tid, exec);
     const turnId = await acquireKeyedLock(this.turnLocks, tid, async () => {
-      await this.ensureLoaded(tid, { cwd, model }, signal);
+      await this.ensureLoaded(tid, { cwd, model, sendGuard }, signal);
       signal?.throwIfAborted?.();
       const s = this.ensureState(tid, true);
 
@@ -2014,7 +2030,7 @@ class Controller {
       let turnStartSent = false;
       try {
         turnStartSent = true;
-        r = await this.client.call('turn/start', params, timeoutMs, signal);
+        r = await this.client.call('turn/start', params, timeoutMs, signal, sendGuard);
       } catch (err) {
         if (signal?.aborted && turnStartSent) {
           // This call held the turn lock and verified the thread idle before sending. If the server did start
@@ -2031,7 +2047,7 @@ class Controller {
             }
           } catch {}
         }
-        try { err.turnRpcSent = true; } catch {}
+        try { err.turnRpcSent = !err.rpcNotSent; } catch {}
         throw err;
       }
       const myTurnId = r?.turn?.id;
@@ -2098,9 +2114,9 @@ class Controller {
     };
     if (isNonEmptyString(options.clientUserMessageId)) params.clientUserMessageId = options.clientUserMessageId;
     try {
-      return await this.client.call('turn/steer', params, options.timeoutMs || 30000, signal);
+      return await this.client.call('turn/steer', params, options.timeoutMs || 30000, signal, options.sendGuard);
     } catch (err) {
-      try { err.steerRpcSent = true; } catch {}
+      try { err.steerRpcSent = !err.rpcNotSent; } catch {}
       throw err;
     }
   }
@@ -2424,6 +2440,17 @@ class Controller {
     // 3. Command & file-change approvals:
     if (APPROVAL_METHODS.has(method)) {
       const isFileChange = method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval';
+      let policyProof;
+      try { policyProof = this.relayApprovalGuard?.(tid, params.turnId || s?.turnId); }
+      catch { this.client.respondTo(proc, rawId, approvalDenyPayload(method)); return; }
+      const approvalConfig = policyProof?.config || this.config;
+      const policyCurrent = () => {
+        try { return !isStale() && (!policyProof || policyProof.check()); } catch { return false; }
+      };
+      if (policyProof && approvalConfig.sandbox === 'read-only') {
+        this.client.respondTo(proc, rawId, approvalDenyPayload(method));
+        return;
+      }
 
       // Hard local denials for both modes.
       if (!s) { this.client.respondTo(proc, rawId, approvalDenyPayload(method)); return; }
@@ -2437,7 +2464,7 @@ class Controller {
         this.client.respondTo(proc, rawId, approvalDenyPayload(method));
         return;
       }
-      if (this.config.networkAccess === false && (
+      if (approvalConfig.networkAccess === false && (
         (params.networkApprovalContext && typeof params.networkApprovalContext === 'object')
         || (Array.isArray(params.proposedNetworkPolicyAmendments) && params.proposedNetworkPolicyAmendments.length > 0)
       )) {
@@ -2466,7 +2493,7 @@ class Controller {
 
       // 3b. Non-auxiliary deterministic mode (DSH 0.3 / missing auxiliary services): ZERO LLM calls.
       if (!this.hasAuxApproval()) {
-        const cwdReal = resolveApprovalCwd(isFileChange ? undefined : params.cwd, s.cwd, this.config.workspaceRoots);
+        const cwdReal = resolveApprovalCwd(isFileChange ? undefined : params.cwd, s.cwd, approvalConfig.workspaceRoots);
         if (!cwdReal) {
           this.client.respondTo(proc, rawId, approvalDenyPayload(method));
           return;
@@ -2491,19 +2518,20 @@ class Controller {
             if (!commandText.trim()) {
               why = 'command text unavailable';
             } else {
-              const verdict = evaluateDeterministicCommandApproval(params, cwdReal, this.config);
+              const verdict = evaluateDeterministicCommandApproval(params, cwdReal, approvalConfig);
               allowed = verdict.allow;
               why = verdict.reason;
             }
           }
         } catch (e) { allowed = false; why = String(e?.message || e); }
+        allowed = allowed && policyCurrent();
         this.client.respondTo(proc, rawId, allowed ? approvalAcceptPayload(method) : approvalDenyPayload(method));
         this.log(`Deterministic local policy ${allowed ? 'ALLOWED' : 'DENIED'} (${why})`);
         return;
       }
 
       // 3c. Auxiliary-model review path.
-      const cwdReal = resolveApprovalCwd(isFileChange ? undefined : params.cwd, s.cwd, this.config.workspaceRoots);
+      const cwdReal = resolveApprovalCwd(isFileChange ? undefined : params.cwd, s.cwd, approvalConfig.workspaceRoots);
       if (!cwdReal) {
         this.log(`Denied approval locally (cwd outside workspace) (${method})`);
         this.client.respondTo(proc, rawId, approvalDenyPayload(method));
@@ -2547,7 +2575,7 @@ class Controller {
             protocol: typeof params.networkApprovalContext.protocol === 'string' ? params.networkApprovalContext.protocol : '',
           };
         }
-        const pathCheck = commandViolatesLocalPathGuard(commandText, cwdReal, params.grantRoot, this.config.workspaceRoots);
+        const pathCheck = commandViolatesLocalPathGuard(commandText, cwdReal, params.grantRoot, approvalConfig.workspaceRoots);
         if (!pathCheck.ok) {
           this.log(`Denied approval locally: ${pathCheck.reason} (${method})`);
           this.client.respondTo(proc, rawId, approvalDenyPayload(method));
@@ -2579,7 +2607,7 @@ class Controller {
 
       const prevChain = this._reviewChains.get(reviewKey) || Promise.resolve();
       const runReview = prevChain.catch(() => {}).then(async () => {
-        if (paEntry.resolved || entryAbort.signal.aborted || isStale()) return { allow: false, reason: 'cancelled before review' };
+        if (paEntry.resolved || entryAbort.signal.aborted || !policyCurrent()) return { allow: false, reason: 'cancelled before review' };
         return this.reviewer.review({
           kind: reviewKind,
           command: isFileChange ? undefined : commandText,
@@ -2601,6 +2629,13 @@ class Controller {
       });
 
       let verdict;
+      const policyTimer = policyProof ? setInterval(() => {
+        if (!policyCurrent() && !paEntry.resolved) {
+          paEntry.resolved = true;
+          entryAbort.abort(new Error('relay policy changed during review'));
+          this.client.respondTo(proc, rawId, approvalDenyPayload(method));
+        }
+      }, 20) : undefined;
       try {
         verdict = await Promise.race([
           runReview,
@@ -2613,6 +2648,7 @@ class Controller {
       } catch (e) {
         verdict = { allow: false, reason: 'review error' };
       } finally {
+        clearInterval(policyTimer);
         this.lifetimeCtrl.signal.removeEventListener('abort', linkAbort);
         entryAbort.abort(); // abort underlying LLM call if we still hold it
         s.reviewInProgress = Math.max(0, (s.reviewInProgress || 1) - 1);
@@ -2632,9 +2668,12 @@ class Controller {
         });
         postCheck = pathsOk ? { ok: true } : { ok: false };
       } else {
-        postCheck = commandViolatesLocalPathGuard(commandText, cwdReal, params.grantRoot, this.config.workspaceRoots);
+        postCheck = commandViolatesLocalPathGuard(commandText, cwdReal, params.grantRoot, approvalConfig.workspaceRoots);
       }
-      if (verdict.allow && postCheck.ok) {
+      const policyAllows = policyCurrent();
+      if (paEntry.resolved) return;
+      paEntry.resolved = true;
+      if (verdict.allow && postCheck.ok && policyAllows) {
         const ok = this.client.respondTo(proc, rawId, approvalAcceptPayload(method));
         this.log(`Auxiliary APPROVED ${method} (sent=${ok}): ${verdict.reason}`);
       } else {

@@ -120,6 +120,34 @@ test('a nominal full response with missing items is incomplete evidence', async 
   }
 });
 
+test('explicitly downgraded full responses never prove a start or steer was not delivered', async () => {
+  for (const kind of ['start', 'steer']) {
+    for (const location of ['response', 'turn']) {
+      for (const itemsView of ['summary', 'notLoaded']) {
+        const target = turn(kind === 'start' ? 'previous-turn' : 'target-turn');
+        const response = { data: [target] };
+        if (location === 'response') response.itemsView = itemsView;
+        else target.itemsView = itemsView;
+        const result = await reconcileInflightOp(runtime({ full: response }), 'thread', operation(kind));
+        assert.equal(result.outcome, 'uncertain', [kind, location, itemsView].join(' '));
+      }
+    }
+  }
+});
+
+test('an exact client id in an explicitly downgraded response still proves delivery', async () => {
+  for (const location of ['response', 'turn']) {
+    for (const itemsView of ['summary', 'notLoaded']) {
+      const target = turn('target-turn', [message('current-client')]);
+      const response = { data: [target] };
+      if (location === 'response') response.itemsView = itemsView;
+      else target.itemsView = itemsView;
+      const result = await reconcileInflightOp(runtime({ full: response }), 'thread', operation('steer'));
+      assert.equal(result.outcome, 'confirmed', [location, itemsView].join(' '));
+    }
+  }
+});
+
 test('a steer target outside the finite full-history window is not proven undelivered', async () => {
   const r = runtime({ full: { data: [turn('newer-turn')], nextCursor: 'older-page' } });
   const result = await reconcileInflightOp(r, 'thread', operation('steer'));

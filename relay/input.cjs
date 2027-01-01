@@ -12,12 +12,31 @@ function contentText(content) {
 }
 
 function cleanTaskText(text) {
-  return String(text || '')
-    .replace(/^Agent\s+\S+\s+sent a message:\s*/g, '')
-    .replace(/Your final answer is delivered automatically if your parent is still online\.[^\n]*\n?/g, '')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  return typeof text === 'string' ? text : String(text ?? '');
+}
+
+const RESULT_DELIVERY_GUIDANCE = 'Your final answer is delivered automatically if your '
+  + 'parent is still online. Include the result and relevant evidence in that answer; the parent does not '
+  + 'receive your full transcript, tool output, or reasoning. If your last action is a message to your '
+  + 'parent, the completion notice omits your final answer; include the result and relevant evidence in that message.';
+
+function taskText(message, initialInput) {
+  const blocks = Array.isArray(message.content) ? message.content : [];
+  const source = message.source;
+  const attribution = blocks[0];
+  const knownRelay = source?.kind === 'agent-message' && source.form === 'relay'
+    && typeof source.senderSessionId === 'string' && source.senderSessionId.length > 0;
+  const hasAttribution = knownRelay && blocks.length >= 2
+    && attribution?.type === 'text' && typeof attribution.text === 'string'
+    && /^Agent [^\r\n]+ sent a message: $/.test(attribution.text);
+  if (!hasAttribution) return cleanTaskText(contentText(blocks));
+
+  // Only standalone blocks from the attributed relay form prove the wrapper.
+  // Historical merged blocks and matching literals inside the body stay intact.
+  let end = blocks.length;
+  if (initialInput && blocks.length >= 3 && blocks[end - 1]?.type === 'text'
+    && blocks[end - 1].text === RESULT_DELIVERY_GUIDANCE) end -= 1;
+  return cleanTaskText(contentText(blocks.slice(1, end)));
 }
 
 /**
@@ -27,12 +46,14 @@ function cleanTaskText(text) {
 function selectAgentInputs(messages) {
   const out = [];
   if (!Array.isArray(messages)) return out;
+  let initialInput = true;
   for (const message of messages) {
     if (!message || message.role !== 'user') continue;
     const kind = message.source?.kind;
     if (kind !== undefined && kind !== 'user' && kind !== 'agent-message') continue;
-    const text = cleanTaskText(contentText(message.content));
-    if (!text) continue;
+    const text = taskText(message, initialInput);
+    initialInput = false;
+    if (!text.trim()) continue;
     out.push({
       id: message.id === undefined ? undefined : String(message.id),
       text,

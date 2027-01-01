@@ -26,15 +26,21 @@ async function collect(stream) {
 }
 
 function childContext(header, extra = {}) {
-  return {
+  const session = { id: header.id, header, deriveMessages: () => extra.messages || [] };
+  const agent = { id: header.id, session };
+  const sandboxPolicy = { resolve: () => ({ mode: extra.sandboxMode }) };
+  const ctx = {
     get(name) {
-      if (name === 'sessions') return { get: (id) => id === header.id ? { header, deriveMessages: () => extra.messages || [] } : undefined };
-      if (name === 'sandboxPolicy' && extra.sandboxMode) return { resolve: () => ({ mode: extra.sandboxMode }) };
+      if (name === 'sessions') return { get: (id) => id === header.id ? session : undefined };
+      if (name === 'agents') return { get: (id) => id === header.id ? agent : undefined };
+      if (name === 'sandboxPolicy' && extra.sandboxMode) return sandboxPolicy;
       if (name in extra) return extra[name];
       return undefined;
     },
     on() { return () => {}; },
   };
+  agent.ctx = ctx;
+  return ctx;
 }
 
 function childHeader(overrides = {}) {
@@ -77,6 +83,7 @@ function makeBroker(overrides = {}) {
     workspaceRoots: [cwd],
     sandbox: 'workspace-write',
     networkAccess: true,
+    workerEnv: f.workerEnv,
     relay: config,
   };
   const deps = overrides.deps || makeMockDeps();
@@ -97,7 +104,7 @@ function makeBroker(overrides = {}) {
   };
 }
 
-function makeMockDeps() {
+function makeMockDeps({ completionDelayMs = 60 } = {}) {
   const runtimes = [];
   class FakeAppServerClient {
     constructor(opts) {
@@ -152,6 +159,10 @@ function makeMockDeps() {
       return tid;
     }
     async ensureLoaded() { this.calls.ensureLoaded += 1; }
+    async getServerLatestTurn(tid) {
+      const state = this.threads.get(tid);
+      return state?.turnId ? { id: state.turnId, status: this.running ? 'inProgress' : state.status, items: [] } : null;
+    }
     async startTurnForThread(tid, { prompt }) {
       this.calls.startTurn += 1;
       this.prompts.push(prompt);
@@ -161,12 +172,13 @@ function makeMockDeps() {
       this.running = true;
       const t = s.turnId;
       // Complete after a small delay so bounded slice may observe completion.
-      setTimeout(() => {
+      this.completeTurn = () => {
         s.items.push({ turnId: t, item: { type: 'agentMessage', text: `MOCK_CODEX_REPLY: ${prompt}` } });
         s.status = 'completed';
         this.running = false;
         for (const fn of this.client.listeners) fn({ method: 'turn/completed', params: { threadId: tid } });
-      }, 60).unref?.();
+      };
+      if (completionDelayMs !== null) setTimeout(this.completeTurn, completionDelayMs).unref?.();
       return t;
     }
     async steer(tid, prompt) {
@@ -389,7 +401,7 @@ test('relay adapter drives broker steps: running polls, completed yields final t
 });
 
 test('broker reuses one Codex thread for follow-up turns and steers new lead input mid-turn', async () => {
-  const deps = makeMockDeps();
+  const deps = makeMockDeps({ completionDelayMs: null });
   const { broker, cwd } = makeBroker({ relay: { waitSliceMs: 40 }, deps });
   const first = await broker.step({
     sessionId: 'child-1',
@@ -414,7 +426,7 @@ test('broker reuses one Codex thread for follow-up turns and steers new lead inp
     hiddenToolsVisible: {},
   });
   assert.ok(afterLead.threadId === tid, 'thread id must stay bound to the child');
-  await new Promise((resolve) => setTimeout(resolve, 120));
+  makeMockDeps.runtimes[0].completeTurn();
   const second = await broker.step({
     sessionId: 'child-1',
     messages: [
@@ -470,7 +482,7 @@ test('broker persists thread bindings and restores them across broker restarts',
   const cwd = f.cwd;
   const header = childHeader({ cwd });
   const base = {
-    baseConfig: { workspaceRoots: [cwd], sandbox: 'workspace-write', codexBin: process.execPath, launcher: process.execPath, launcherPrefixArgs: [], fixedVersion: '0.179.0' },
+    baseConfig: { workspaceRoots: [cwd], sandbox: 'workspace-write', codexBin: process.execPath, launcher: process.execPath, launcherPrefixArgs: [], fixedVersion: '0.179.0', workerEnv: f.workerEnv },
     deps: makeMockDeps(),
     logger: null,
   };

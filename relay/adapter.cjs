@@ -63,6 +63,11 @@ function buildFinalText(result) {
   return 'Codex relay finished with no output text.';
 }
 
+function matchesAuthoritativeResult(result, snapshot) {
+  return snapshot && ['threadId', 'turnId', 'status', 'text']
+    .every((key) => result?.[key] === snapshot[key]);
+}
+
 class RelayLlmAdapter {
   constructor({ broker, provider = PROVIDER, model = MODEL, preset = PRESET_ID, logger }) {
     this.broker = broker;
@@ -70,6 +75,7 @@ class RelayLlmAdapter {
     this.model = model;
     this.preset = preset;
     this.logger = logger;
+    this.issuedCalls = new Map();
   }
 
   providerInfo(provider) {
@@ -134,6 +140,9 @@ class RelayLlmAdapter {
 
   *yieldRelayCall(sessionId) {
     const call = this.broker.nextToolCall(sessionId);
+    const runtime = this.broker.getState(sessionId)?.runtime;
+    this.issuedCalls.set(sessionId, { id: call.id, session: this.broker.sessionOf(sessionId),
+      runtime, controller: runtime?.controller, clientGeneration: runtime?.client?.generation });
     // Passing a distinct monotonic `poll` sequence number ensures DSH's repeat-tool
     // reminder (which keys on identical tool name + arguments) never mistakes
     // normal long-running Codex polling for a stuck loop and injects alarming
@@ -221,18 +230,35 @@ class RelayLlmAdapter {
       header,
     });
 
+    const snapshot = this.broker.adapterSnapshot(sessionId);
     const latestResult = latestRelayToolResult(messages);
     if (latestResult) {
-      if (latestResult.message.isError) {
-        // A cancelled tool call (e.g. user pressed Stop) carries isError=true.
-        // Yield a short normal stop text instead of throwing a second LLM error,
-        // so the child settles cleanly and DSH emits an accurate stopped notice.
-        const text = contentText(latestResult.message.content) || 'Codex relay step was interrupted.';
-        this.broker.recordFinal(sessionId, text);
-        yield* this.yieldText(text);
+      const parsed = parseRelayToolResult(latestResult.message);
+      const issued = this.issuedCalls.get(sessionId);
+      const runtime = this.broker.getState(sessionId)?.runtime;
+      const receipt = this.broker.getState(sessionId)?.adapterCallReceipt;
+      const currentCall = issued?.id === latestResult.call.id
+        && issued.session === this.broker.sessionOf(sessionId)
+        && (receipt?.id === issued.id && receipt.finished
+          ? receipt.session === issued.session && receipt.runtime === runtime
+            && receipt.controller === runtime?.controller && receipt.clientGeneration === runtime?.client?.generation
+          : issued.runtime === runtime && issued.controller === runtime?.controller
+            && issued.clientGeneration === runtime?.client?.generation);
+      if (latestResult.message.isError && currentCall) {
+        this.issuedCalls.delete(sessionId);
+        throw new Error('codex-native-relay: relay step failed: '
+          + (contentText(latestResult.message.content) || 'the broker could not recover the Codex worker'));
+      }
+      if (currentCall && receipt?.finished && matchesAuthoritativeResult(parsed, receipt.operationFailure)) {
+        this.issuedCalls.delete(sessionId);
+        throw new Error('codex-native-relay: relay step failed: ' + (parsed.text || 'the broker could not verify the Codex worker'));
+      }
+      // Tool history can outlive the Session object and the worker process.
+      // Only the broker can establish a result's current lifecycle and turn.
+      if (latestResult.message.isError || !matchesAuthoritativeResult(parsed, snapshot)) {
+        yield* this.yieldRelayCall(sessionId);
         return;
       }
-      const parsed = parseRelayToolResult(latestResult.message);
       const status = parsed.status;
       if (status === 'running' || status === 'waitingForInput' || status === 'uncertain') {
         // If the user queued a message on `next-turn` (plain Enter in Web UI),
@@ -250,8 +276,7 @@ class RelayLlmAdapter {
         return;
       }
       if (status === 'completed' || status === 'failed' || status === 'aborted') {
-        this.broker.recordFinal(sessionId, buildFinalText(parsed));
-        yield* this.yieldText(buildFinalText(parsed));
+        yield* this.yieldText(buildFinalText(snapshot));
         return;
       }
       throw new Error(`codex-native-relay: unrecognized relay tool status "${String(status)}"`);
@@ -259,12 +284,10 @@ class RelayLlmAdapter {
 
     const inputs = selectAgentInputs(messages);
     if (!inputs.length) {
-      const state = this.broker.getState(sessionId);
-      if (state?.phase === 'completed' && state.finalText) {
-        yield* this.yieldText(state.finalText);
+      if (snapshot && ['completed', 'failed', 'aborted'].includes(snapshot.status)) {
+        yield* this.yieldText(buildFinalText(snapshot));
         return;
       }
-      throw new Error('codex-native-relay: no user instruction found in relay child history');
     }
     yield* this.yieldRelayCall(sessionId);
   }

@@ -15,6 +15,7 @@ function createWorkerRuntime({ deps, config, logger, codexBin, onEvent }) {
     clientName: config.clientName || 'codex-tui',
     extraArgs: config.extraArgs,
     defaultCwd: config.workspaceRoots[0],
+    env: config.workerEnv,
   });
   const controller = new deps.Controller({
     config: {

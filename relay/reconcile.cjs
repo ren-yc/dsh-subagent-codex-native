@@ -59,7 +59,9 @@ async function queryRecentTurns(runtime, threadId, limit = 20) {
   try {
     const r = await call({ threadId, limit, sortDirection: 'desc', itemsView: 'full' });
     if (Array.isArray(r?.data)) {
-      const authoritative = r.data.every((turn) => turn && typeof turn.id === 'string' && Array.isArray(turn.items));
+      const authoritative = (r.itemsView === undefined || r.itemsView === 'full')
+        && r.data.every((turn) => turn && typeof turn.id === 'string' && Array.isArray(turn.items)
+          && (turn.itemsView === undefined || turn.itemsView === 'full'));
       return { turns: mergeWithLocal(r.data), authoritative, serverTurns: authoritative ? r.data : [] };
     }
   } catch {}
@@ -121,7 +123,8 @@ async function reconcileInflightOp(runtime, threadId, op, { cwd, signal } = {}) 
   const { controller } = runtime;
   const explicitExpectedTurnId = op.expectedTurnId;
   try {
-    await controller.ensureLoaded(threadId, { cwd, sandbox: undefined }, signal);
+    const options = runtime.relayResumeOptions?.(signal) || { cwd, sandbox: undefined };
+    await controller.ensureLoaded(threadId, options, signal);
   } catch (err) {
     return { outcome: 'uncertain', reason: `thread/resume failed during reconciliation: ${String(err?.message || err)}` };
   }

@@ -6,6 +6,7 @@ const path = require('node:path');
 const { AppServerClient, Controller, fixture } = require('./helpers.cjs');
 const { RelayBroker } = require('../relay/broker.cjs');
 const { PRESET_ID, TOOL_NAME } = require('../relay/constants.cjs');
+const { sessionPersistenceFixture } = require('./session-persistence.cjs');
 
 function setupBroker(f, header, stateDir, relayOverrides = {}) {
   const config = {
@@ -14,10 +15,13 @@ function setupBroker(f, header, stateDir, relayOverrides = {}) {
     launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')],
     fixedVersion: '0.179.0',
     workspaceRoots: [f.cwd],
+    workerEnv: f.workerEnv,
     sandbox: 'workspace-write',
     networkAccess: true,
     relay: { enabled: true, waitSliceMs: 80, stateDir, ...relayOverrides },
   };
+  const session = { id: header.id, header };
+  const agent = { id: header.id, session, ctx: { get: () => undefined } };
   const broker = new RelayBroker({
     config,
     baseConfig: config,
@@ -25,7 +29,8 @@ function setupBroker(f, header, stateDir, relayOverrides = {}) {
     logger: null,
     ctx: {
       get(name) {
-        if (name === 'sessions') return { get: (id) => id === header.id ? { header } : undefined };
+        if (name === 'sessions') return { get: (id) => id === header.id ? session : undefined };
+        if (name === 'agents') return { get: (id) => id === header.id ? agent : undefined };
         return undefined;
       },
       on() { return () => {}; },
@@ -499,23 +504,18 @@ test('conflicting threadId between persisted snapshot and Session plugin record 
   const id = 'relay-conflict-binding';
   const header = makeHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
-  const fakeRecordApi = {
-    appendPluginRecord(session, type, data) {
-      session.events.push({ type, data, seq: session.events.length, ignorable: true });
-    },
-  };
   const events = [];
-  const sessionObj = { header, events, readEvents: async () => events };
+  const { ctx, recordApi: fakeRecordApi } = sessionPersistenceFixture(header, events);
   const config = {
     codexBin: process.execPath,
     launcher: process.execPath,
     launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')],
     fixedVersion: '0.179.0',
     workspaceRoots: [f.cwd],
+    workerEnv: f.workerEnv,
     sandbox: 'workspace-write',
     relay: { enabled: true, stateDir, waitSliceMs: 60 },
   };
-  const ctx = { get: (n) => (n === 'sessions' ? { get: (sid) => (sid === id ? sessionObj : undefined) } : undefined), on: () => () => {} };
   const b1 = new RelayBroker({ config, baseConfig: config, deps: { AppServerClient, Controller }, ctx, recordApi: fakeRecordApi });
   t.after(() => b1.dispose());
   const first = await driveUntilSettled(b1, id, [userMsg('cf-1', 'first')]);
@@ -579,6 +579,8 @@ test('multiple relay children on one broker stay isolated and never cross-steer'
   withCodexHome(t, f);
   const h1 = makeHeader('relay-iso-1', f.cwd);
   const h2 = makeHeader('relay-iso-2', f.cwd);
+  const liveSessions = new Map([[h1.id, { id: h1.id, header: h1 }], [h2.id, { id: h2.id, header: h2 }]]);
+  const liveAgents = new Map([...liveSessions].map(([id, session]) => [id, { id, session, ctx: { get: () => undefined } }]));
   const broker = new RelayBroker({
     config: {
       codexBin: process.execPath,
@@ -586,6 +588,7 @@ test('multiple relay children on one broker stay isolated and never cross-steer'
       launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')],
       fixedVersion: '0.179.0',
       workspaceRoots: [f.cwd],
+    workerEnv: f.workerEnv,
       sandbox: 'workspace-write',
       relay: { enabled: true, waitSliceMs: 80, stateDir: path.join(f.root, 'state') },
     },
@@ -593,8 +596,9 @@ test('multiple relay children on one broker stay isolated and never cross-steer'
     deps: { AppServerClient, Controller },
     ctx: {
       get(name) {
+        if (name === 'agents') return { get: (sid) => liveAgents.get(sid) };
         if (name === 'sessions') {
-          return { get: (sid) => (sid === h1.id ? { header: h1 } : sid === h2.id ? { header: h2 } : undefined) };
+          return { get: (sid) => liveSessions.get(sid) };
         }
         return undefined;
       },
@@ -661,20 +665,14 @@ test('thread binding survives stateDir deletion via Session plugin records (no r
   const header = makeHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const sessionEvents = [];
-  const sessionObj = { header, readEvents: async () => sessionEvents, seq: 0 };
-  // Simulate session plugin record store.
-  const recordApi = {
-    appendPluginRecord(session, type, data) {
-      sessionEvents.push({ type, data, seq: sessionEvents.length, ignorable: true });
-      session.seq = sessionEvents.length;
-    },
-  };
+  const { ctx, recordApi } = sessionPersistenceFixture(header, sessionEvents);
   const config = {
     codexBin: process.execPath,
     launcher: process.execPath,
     launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')],
     fixedVersion: '0.179.0',
     workspaceRoots: [f.cwd],
+    workerEnv: f.workerEnv,
     sandbox: 'workspace-write',
     relay: { enabled: true, waitSliceMs: 80, stateDir },
   };
@@ -682,7 +680,7 @@ test('thread binding survives stateDir deletion via Session plugin records (no r
     config: { ...config, sandbox: sb || 'workspace-write' },
     baseConfig: { ...config, sandbox: sb || 'workspace-write' },
     deps: { AppServerClient, Controller },
-    ctx: { get: (n) => (n === 'sessions' ? { get: (sid) => (sid === id ? sessionObj : undefined) } : undefined), on: () => () => {} },
+    ctx,
     recordApi,
   });
 
@@ -769,19 +767,14 @@ test('cross-process resume never forks a new thread when adapter noteAdapterCall
   const header = makeHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const sessionEvents = [];
-  const sessionObj = { header, readEvents: async () => sessionEvents, seq: 0 };
-  const recordApi = {
-    appendPluginRecord(session, type, data) {
-      sessionEvents.push({ type, data, seq: sessionEvents.length, ignorable: true });
-      session.seq = sessionEvents.length;
-    },
-  };
+  const { ctx, recordApi } = sessionPersistenceFixture(header, sessionEvents);
   const baseCfg = {
     codexBin: process.execPath,
     launcher: process.execPath,
     launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')],
     fixedVersion: '0.179.0',
     workspaceRoots: [f.cwd],
+    workerEnv: f.workerEnv,
     sandbox: 'workspace-write',
     relay: { enabled: true, waitSliceMs: 80, stateDir },
   };
@@ -789,7 +782,7 @@ test('cross-process resume never forks a new thread when adapter noteAdapterCall
     config: baseCfg,
     baseConfig: baseCfg,
     deps: { AppServerClient, Controller },
-    ctx: { get: (n) => (n === 'sessions' ? { get: (sid) => (sid === id ? sessionObj : undefined) } : undefined), on: () => () => {} },
+    ctx,
     recordApi,
   });
 

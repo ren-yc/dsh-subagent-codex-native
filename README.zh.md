@@ -55,7 +55,7 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 | `relay.waitSliceMs` | `8000` | relay 工具把控制权交还 child loop 以接纳新消息前的有界等待毫秒数（新消息到达会提前唤醒） |
 | `relay.maxDepth` | `1` | 传给 `spawn` provider 的 relay `subagent_codex` 委派深度上限 |
 | `relay.uncertainBudgetMs` | `90000` | 未确认的 Codex 提交持续对账的最长毫秒数；超时后明确失败该轮且绝不盲目重发 |
-| `relay.stateDir` | 未设置 | 可选绝对目录，用于存放原子写入的 relay 状态快照。Codex thread 绑定与已处理消息 id 还会以可忽略的插件记录（`plugin:dsh-subagent-codex-native/relay-state`）持久化在子代理 DSH Session 中 |
+| `relay.stateDir` | 未设置 | 可选的宿主可信绝对目录，用于原子状态快照；必须与全部配置工作区及 worker 实际临时可写域隔离。拒绝链接、硬链接状态文件以及被替换的目录或文件。child 具有可验证的公开持久化 backend 时也支持只使用 Session 持久化 |
 
 ### 原生可续跑子代理模式（`relay.enabled: true`）
 
@@ -73,6 +73,10 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 - 取消（工具 signal abort、`interrupt_agent`、浏览器 Stop）会立即触发子代理代次栅栏并中断 Codex turn；取消后仍可在同一 Codex thread 上继续下发新任务。
 - 线程绑定与已处理消息 id 同时保存在原子 `stateDir` 快照和子代理 DSH Session 的插件记录中，恢复时交叉核对。若两处 `threadId` 冲突，或绑定的 Codex rollout 缺失/损坏，会明确报错，绝不静默新建 thread 冒充续跑；每次执行与恢复后都重新校验权限沙箱。
 - 恢复采用最新完整输入状态并保留取消标记，保证明确未送达的消息仍可投递。Stop 会立即将输入 id 保存到独立取消账本，覆盖首次 Codex thread 绑定前、RPC 等待中及 child 锁等待中的场景；停止前已排队的调用也不能继续提交。账本使用 `stateDir/cancellations` 快照与可忽略的 Session 记录（`plugin:dsh-subagent-codex-native/relay-cancellation`）。任一路径完成持久化后，取消指令才具备冷恢复保证；持久化失败会明确报告。新提交必须先成功保存到持久化快照或已刷盘的 Session 记录；两条存储路径均失败时不发送请求。
+- 每次操作读取真实 child 当前的本机工作目录与沙箱策略。目录变化后沿同一 Codex thread 跟随新目录；目录变化或权限收紧时，先停止并确认旧任务结束再接纳新工作。策略中断保留尚未投递的新消息，不自动重放旧工作。策略解析失败会明确拒绝执行；策略或 child 生命周期变化会撤销待处理审批。权限放宽时，运行中的旧 turn 仍受入场权限上限约束。
+- 仅使用 Session 持久化时，必须经过 child 域公开持久化屏障，再按精确 seq、完整内容和唯一写入证明回读目标记录。普通 flush 监听器或内存 Session 本身不能授权提交。可信快照成功不等待挂起的 Session 镜像。
+- 冷恢复先核验服务端最新完整 turn，再展示其真实终态与正文，包括 interrupted 与 failed；历史工具结果、摘要报告和上一轮最终文本不能代替当前结果。完整历史不可用时保留累计对账预算，耗尽后明确失败本次恢复，不冒称 worker 结果。任务正文保留缩进、Tab、连续空格与空行，只去除结构及来源均可确认的 DSH 包装。
+- 委派不依赖 lead 选择的执行宿主：Codex 仍在本机运行，使用 child 可用的本机目录。选择远程宿主不会迁移 Codex、凭据或文件系统。挂载会扫描同一注册作用域内的全部冲突行，卸载只恢复仍由本插件持有修改所有权的条目。
 - relay 子会话使用固定模型路由。误改模型选择后，会在调用其他模型前明确拒绝执行并提示恢复准确的 relay 路由；选择器本身仍可编辑。relay 子会话也拒绝 DSH 压缩，包括指定独立摘要模型的请求；Codex 自行管理自身历史。
 - `relay.enabled: true` 时默认隐藏六个直接工具；设置 `directTools: 'always'` 或 `relay.exposeDirectTools: true` 可同时暴露。
 - 首版边界：支持文本任务与 lead→child 消息；暂不支持 Codex 反向调用 DSH 协作工具、Team/workflow 集成、structured output、多模态输入、子代理模型切换及 Codex 内部轨迹 UI 展示。

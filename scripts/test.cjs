@@ -24,7 +24,9 @@ for (let i = 2; i < process.argv.length; i++) {
     dshInstalls.push(target);
   }
 }
-const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-codex-test-'));
+// Relay snapshots must live outside the worker's standing /tmp write grant.
+const tempBase = process.platform !== 'win32' && fs.existsSync('/var/tmp') ? '/var/tmp' : os.tmpdir();
+const temp = fs.mkdtempSync(path.join(tempBase, 'dsh-codex-test-'));
 const suite = path.join(temp, 'suite');
 const home = path.join(temp, 'home');
 const codexHome = path.join(temp, 'codex-home');
@@ -87,7 +89,7 @@ try {
   process.stderr.write(String(err.stack || err) + '\n');
 } finally {
   const parent = fs.realpathSync.native(path.dirname(temp));
-  if (parent !== fs.realpathSync.native(os.tmpdir()) || !path.basename(temp).startsWith('dsh-codex-test-')) throw new Error('unsafe cleanup path');
+  if (parent !== fs.realpathSync.native(tempBase) || !path.basename(temp).startsWith('dsh-codex-test-')) throw new Error('unsafe cleanup path');
   fs.rmSync(temp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 }
 process.exitCode = status;

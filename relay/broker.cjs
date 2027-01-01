@@ -7,6 +7,7 @@ const { assertDelegatedChild, isDelegatedChildHeader } = require('./identity.cjs
 const { selectAgentInputs } = require('./input.cjs');
 const { createWorkerRuntime } = require('./worker-runtime.cjs');
 const { RelayStateStore } = require('./store.cjs');
+const { RelayPolicy, policyChanged } = require('./policy.cjs');
 const {
   classifyRpcFailure,
   isConflictOrNoActiveError,
@@ -61,7 +62,11 @@ class RelayBroker {
     this.preset = { id: this.presetId, registered: false, error: undefined };
     this.disposed = false;
     this.offEvents = [];
-    this.store = new RelayStateStore({ stateDir: this.stateDir, ctx, logger, recordApi });
+    this.workerEnv = Object.freeze({ ...(this.baseConfig.workerEnv || process.env) });
+    this.policy = new RelayPolicy(this);
+    this.store = new RelayStateStore({ stateDir: this.stateDir, ctx, logger, recordApi,
+      workspaceRoots: this.baseConfig.workspaceRoots, workerEnv: this.workerEnv,
+      resolveSessionContext: (id) => this.resolveSessionContext(id) });
     // Seed lightweight known bindings synchronously so getState() reflects the
     // persisted thread id immediately after construction. hydrateState() still
     // merges Session plugin records and checks conflicts before the first step.
@@ -75,8 +80,10 @@ class RelayBroker {
       s.processedIds = new Set(Array.isArray(snap.processedIds) ? snap.processedIds : []);
       s.cancelledInputIds = new Set(Array.isArray(snap.cancelledInputIds) ? snap.cancelledInputIds : []);
       s.interruptPending = Boolean(snap.interruptPending);
+      s.policyStopPending = Boolean(snap.policyStopPending);
       s.processedCount = Number(snap.processedCount) || 0;
       s.finalText = snap.finalText || null;
+      s.finalTurnId = snap.finalTurnId || null;
       s.lastResult = snap.result || null;
       s.revision = Number(snap.revision) || 0;
       s.phase = ['completed', 'aborted', 'failed'].includes(snap.phase)
@@ -103,6 +110,10 @@ class RelayBroker {
         });
       }
       if (!this.sessions.has(id)) return;
+      if (event?.type === 'workspace-root/change' || event?.type === 'sandbox/mode') {
+        const state = this.sessions.get(id);
+        try { this.policy.read(state); } catch {}
+      }
       if (event?.type === 'turn/end') {
         const state = this.sessions.get(id);
         if (state?.wakeWaiters.size) this.wakeAll(state);
@@ -152,6 +163,18 @@ class RelayBroker {
     return sessions?.get?.(sessionId) || undefined;
   }
 
+  resolveSessionContext(sessionId, preferred) {
+    const id = String(sessionId);
+    const state = this.sessions.get(id);
+    const agent = preferred || this.ctx?.get?.('agents')?.get?.(id) || state?.agent;
+    if (!agent?.ctx || !agent.session || String(agent.id) !== id
+      || String(agent.session.id ?? agent.session.header?.id) !== id
+      || String(agent.session.header?.id) !== id) return undefined;
+    const resident = this.sessionOf(id);
+    if (resident && resident !== agent.session) return undefined;
+    return { agent, ctx: agent.ctx, session: agent.session };
+  }
+
   sessionHeader(sessionId) {
     try {
       const session = this.sessionOf(sessionId);
@@ -198,6 +221,8 @@ class RelayBroker {
       loadedFromStore: false,
       lastPrompt: '',
       finalText: null,
+      finalTurnId: null,
+      policyEpoch: 0,
       lastResult: null,
       turnAbortCtrl: null,
       runtime: null,
@@ -232,10 +257,12 @@ class RelayBroker {
     state.processedIds = new Set(loaded.processedIds || []);
     for (const pid of loaded.cancelledInputIds || []) state.cancelledInputIds.add(pid);
     state.interruptPending = Boolean(loaded.interruptPending || state.abortRequested);
+    state.policyStopPending = Boolean(loaded.policyStopPending);
     state.processedCount = loaded.processedCount || 0;
     if (!state.inflightOp && loaded.inflightOp) state.inflightOp = loaded.inflightOp;
-    if (loaded.finalText) state.finalText = loaded.finalText;
-    if (loaded.lastResult) state.lastResult = loaded.lastResult;
+    state.finalText = loaded.finalText ?? null;
+    state.finalTurnId = loaded.finalTurnId ?? null;
+    state.lastResult = loaded.lastResult ?? null;
     state.revision = Math.max(state.revision || 0, loaded.revision || 0);
     // Preserve durable terminal status; active server state is rechecked by step.
     if (loaded.restored && !state.abortRequested) state.phase = loaded.phase;
@@ -265,10 +292,12 @@ class RelayBroker {
   nextToolCall(sessionId) {
     const state = this.ensureSession(sessionId);
     state.callSeq += 1;
-    return {
+    const call = {
       id: `relay-${String(sessionId).replace(/[^A-Za-z0-9._-]/g, '_')}-${state.callSeq}`,
       sequence: state.callSeq,
     };
+    state.adapterCallReceipt = { id: call.id, session: this.sessionOf(sessionId) };
+    return call;
   }
 
   /** Serialize relay steps and state-mutating aborts for one child. */
@@ -299,15 +328,7 @@ class RelayBroker {
   }
 
   effectiveSandbox(sessionId) {
-    const configured = this.baseConfig.sandbox === 'read-only' ? 'read-only' : 'workspace-write';
-    try {
-      const policyService = this.ctx?.get?.('sandboxPolicy');
-      const session = this.sessionOf(sessionId);
-      const mode = policyService?.resolve?.(session ? { session } : undefined)?.mode
-        || (session ? undefined : policyService?.defaultMode);
-      if (mode === 'read-only') return 'read-only';
-    } catch {}
-    return configured;
+    return this.policy.read(this.ensureSession(sessionId)).mode;
   }
 
   ensureRuntime(sessionId) {
@@ -321,6 +342,7 @@ class RelayBroker {
       config: {
         ...this.baseConfig,
         sandbox: this.effectiveSandbox(sessionId),
+        workerEnv: this.workerEnv,
       },
       logger: this.logger,
       onEvent: (ev) => {
@@ -335,6 +357,15 @@ class RelayBroker {
     });
     if (typeof this.shareAux === 'function') this.shareAux(runtime.controller);
     state.runtime = runtime;
+    state.authority = undefined;
+    runtime.controller.relayApprovalGuard = (tid, turnId) => this.policy.approval(state, tid, turnId);
+    runtime.relayResumeOptions = (signal) => {
+      const snapshot = this.policy.read(state);
+      const generation = state.generation;
+      runtime.controller.config.sandbox = snapshot.mode;
+      runtime.controller.config.workspaceRoots = [snapshot.cwd];
+      return { cwd: snapshot.cwd, sendGuard: this.policy.threadSendGuard(state, snapshot, generation, signal, true) };
+    };
     return runtime;
   }
 
@@ -344,6 +375,11 @@ class RelayBroker {
     }
     const header = this.sessionHeader(sessionId);
     assertDelegatedChild({ sessionId, header, expectedPreset: this.presetId });
+    if (exec?.agent?.ctx) {
+      const live = this.resolveSessionContext(sessionId, exec.agent);
+      if (!live) throw new Error('codex_relay_step requires the live child Agent and Session service domain');
+      this.ensureSession(sessionId).agent = exec.agent;
+    }
     return header;
   }
 
@@ -414,6 +450,7 @@ class RelayBroker {
 
   observeCancellation(state, reason, { messages, turn } = {}) {
     state.abortRequested = true;
+    state.policyStopPending = false;
     const session = this.sessionOf(state.sessionId);
     const observedTurn = turn ?? this.dshTurnOf(session);
     if (Number.isSafeInteger(observedTurn)) state.cancelledDshTurns.add(observedTurn);
@@ -612,9 +649,103 @@ class RelayBroker {
   /** Resume a persisted Codex thread and surface a hard error if rollout is missing. */
   async resumeBoundThread(state, runtime, cwd, signal) {
     if (!state.threadId) return;
-    runtime.controller.config.sandbox = this.effectiveSandbox(state.sessionId);
+    const snapshot = this.policy.read(state);
+    const generation = state.generation;
+    const sendGuard = this.policy.threadSendGuard(state, snapshot, generation, signal, true);
+    runtime.controller.config.sandbox = snapshot.mode;
+    runtime.controller.config.workspaceRoots = [snapshot.cwd];
     if (runtime.controller.isThreadLoaded?.(runtime.controller.threads.get(state.threadId))) return;
-    await runtime.controller.ensureLoaded(state.threadId, { cwd }, signal);
+    await runtime.controller.ensureLoaded(state.threadId, { cwd: snapshot.cwd, sendGuard }, signal);
+    sendGuard();
+  }
+
+  adapterSnapshot(sessionId) {
+    const state = this.getState(sessionId);
+    const authority = state?.authority;
+    if (!authority || authority.session !== this.sessionOf(sessionId) || authority.runtime !== state.runtime
+      || authority.controller !== state.runtime?.controller || authority.clientGeneration !== state.runtime?.client?.generation
+      || authority.generation !== state.generation || authority.policyEpoch !== state.policyEpoch
+      || state.phase === 'uncertain' || state.inflightOp || state.interruptPending) return undefined;
+    return state.lastResult;
+  }
+
+  markAuthority(state) {
+    state.authority = { session: this.sessionOf(state.sessionId), runtime: state.runtime,
+      controller: state.runtime?.controller, clientGeneration: state.runtime?.client?.generation,
+      generation: state.generation, policyEpoch: state.policyEpoch };
+  }
+
+  async recoverAuthority(state, runtime, signal) {
+    if (!state.threadId) return true;
+    if (this.adapterSnapshot(state.sessionId)) return true;
+    const generation = state.generation;
+    let response;
+    try { response = await runtime.client.call('thread/turns/list', {
+      threadId: state.threadId, limit: 1, sortDirection: 'desc', itemsView: 'full',
+    }, this.rpcTimeoutMs, signal); } catch {}
+    this.assertGeneration(state, generation, signal);
+    const latest = Array.isArray(response?.data) ? response.data[0] : undefined;
+    if (Array.isArray(response?.data) && response.data.length === 0 && !state.lastTurnId
+      && !state.turnsOnThread && !state.inflightOp) return true;
+    if (!latest || typeof latest.id !== 'string' || !latest.id || !Array.isArray(latest.items)
+      || (latest.itemsView !== undefined && latest.itemsView !== 'full')
+      || (response?.itemsView !== undefined && response.itemsView !== 'full')
+      || !['inProgress', 'completed', 'interrupted', 'aborted', 'failed', 'error'].includes(latest.status)
+      || latest.items.some((item) => !item || typeof item.type !== 'string')) {
+      state.phase = 'uncertain';
+      return false;
+    }
+    const local = runtime.controller.threads.get(state.threadId);
+    if (!local) { state.phase = 'uncertain'; return false; }
+    const crashInterrupted = latest.status === 'inProgress' && local.status === 'interrupted'
+      && local.lastTurnStatuses?.[latest.id] === 'interrupted';
+    const status = crashInterrupted ? 'interrupted' : latest.status;
+    const stoppedByUser = state.phase === 'aborted' && state.cancelledInputIds.size && !state.interruptPending && !state.inflightOp;
+    local.items = [];
+    local.itemsBytes = 0;
+    local.fileChangesById = {};
+    local.error = latest.error?.message || (crashInterrupted ? 'Previous Codex process ended during this turn.' : null);
+    local.turnId = latest.id;
+    local.status = status;
+    local.activeTurnId = status === 'inProgress' ? latest.id : null;
+    local.lastTurnStatuses[latest.id] = status;
+    runtime.controller.recordItems(state.threadId, latest.id, latest.items, 'completed');
+    state.lastTurnId = latest.id;
+    state.activeTurnId = local.activeTurnId;
+    if (stoppedByUser && status !== 'inProgress') {
+      state.phase = 'aborted';
+      state.finalText = 'Codex turn was interrupted.';
+      state.finalTurnId = latest.id;
+      return true;
+    }
+    state.phase = status === 'inProgress' ? 'running' : 'idle';
+    state.finalText = null;
+    state.finalTurnId = null;
+    if (status !== 'inProgress') this.finishStepSnapshot(state, runtime.controller.report(state.threadId, latest.id), signal);
+    return true;
+  }
+
+  async stopForPolicyChange(state, runtime, cwd, signal) {
+    if (!state.policyStopPending) return true;
+    const generation = state.generation;
+    if (state.inflightOp) await this.reconcilePendingState(state, runtime, cwd, signal);
+    this.assertGeneration(state, generation, signal);
+    const stopped = await this.confirmInterruption(state, state.activeTurnId || state.lastTurnId);
+    this.assertGeneration(state, generation, signal);
+    if (!stopped.stopped) { state.phase = 'uncertain'; return false; }
+    state.policyStopPending = false;
+    state.interruptPending = false;
+    state.activeTurnId = null;
+    state.turnPolicy = undefined;
+    state.phase = 'aborted';
+    state.finalText = 'Codex turn was interrupted because the child workspace or sandbox policy changed. Previous work was not replayed.';
+    state.finalTurnId = stopped.latest?.id || state.lastTurnId;
+    state.lastTurnId = state.finalTurnId;
+    state.lastResult = { status: 'aborted', text: state.finalText, threadId: state.threadId || undefined, turnId: state.lastTurnId || undefined };
+    await this.persistDurable(state);
+    this.assertGeneration(state, generation, signal);
+    this.markAuthority(state);
+    return true;
   }
 
   /**
@@ -624,6 +755,7 @@ class RelayBroker {
    */
   async reconcilePendingState(state, runtime, cwd, signal) {
     const generation = state.generation;
+    state.authority = undefined;
     if (!state.threadId) {
       // A brand-new thread creation or first turn failed before a threadId was
       // persisted; if an op was recorded with threadId=null, re-check stateDir.
@@ -709,6 +841,30 @@ class RelayBroker {
   async submitNewTurn(state, pending, cwd, signal, exec) {
     const runtime = state.runtime;
     const generation = state.generation;
+    const snapshot = this.policy.read(state);
+    cwd = snapshot.cwd;
+    runtime.controller.config.sandbox = snapshot.mode;
+    runtime.controller.config.workspaceRoots = [cwd];
+    let durableGuard;
+    const policyGuard = this.policy.threadSendGuard(state, snapshot, generation, signal);
+    const sendGuard = (method, params) => {
+      policyGuard(method, params);
+      if (method === 'turn/start') durableGuard();
+      if (params?.cwd !== undefined && params.cwd !== snapshot.cwd) throw policyChanged('The request cwd differs from the current child policy.');
+      if (method === 'turn/start') {
+        const expected = runtime.controller.sandboxPolicyObject(snapshot.cwd);
+        if (JSON.stringify(params.sandboxPolicy) !== JSON.stringify(expected)
+          || (snapshot.mode === 'read-only' && params.sandboxPolicy.type !== 'readOnly')
+          || (snapshot.mode !== 'read-only' && (params.sandboxPolicy.type !== 'workspaceWrite'
+            || JSON.stringify(params.sandboxPolicy.writableRoots) !== JSON.stringify(snapshot.writableRoots)))) {
+          throw policyChanged('The request sandbox differs from the current child policy.');
+        }
+      }
+      state.turnPolicy = snapshot;
+      state.finalText = null;
+      state.finalTurnId = null;
+      state.authority = undefined;
+    };
     const text = pending.map((p) => p.text).join('\n\n');
     const ids = pending.map((p, i) => p.id || `anon-${i}-${state.processedCount}`);
     const latestTurns = await listRecentTurns(runtime, state.threadId, 1);
@@ -733,7 +889,8 @@ class RelayBroker {
       ? AbortSignal.any([signal, state.turnAbortCtrl.signal])
       : state.turnAbortCtrl.signal;
     try {
-      await this.persistDurable(state, { flush: true });
+      await this.persistDurable(state, { flush: true, guard: () => this.policy.guard(state, snapshot, generation, signal) });
+      durableGuard = this.store.captureDurableGuard(state);
     } catch (err) {
       state.inflightOp = undefined;
       this.unmarkIds(state, ids.filter((id) => !state.cancelledInputIds.has(id)));
@@ -758,6 +915,7 @@ class RelayBroker {
         signal: turnSignal,
         clientUserMessageId: clientId,
         timeoutMs: this.rpcTimeoutMs,
+        sendGuard,
       }, { agent: exec?.agent });
     } catch (err) {
       this.assertGeneration(state, generation, turnSignal);
@@ -845,6 +1003,12 @@ class RelayBroker {
   async submitSteer(state, pending, targetTurnId, signal) {
     const runtime = state.runtime;
     const generation = state.generation;
+    const snapshot = this.policy.read(state);
+    let durableGuard;
+    const sendGuard = (method) => {
+      this.policy.guard(state, snapshot, generation, signal);
+      if (method === 'turn/steer') durableGuard();
+    };
     const text = pending.map((p) => p.text).join('\n\n');
     const ids = pending.map((p, i) => p.id || `anon-steer-${i}-${state.processedCount}`);
     const clientId = batchIdOf(ids, 'steer');
@@ -864,7 +1028,8 @@ class RelayBroker {
       : state.turnAbortCtrl.signal;
     // Both submission paths require one durable write-ahead copy before RPC.
     try {
-      await this.persistDurable(state, { flush: true });
+      await this.persistDurable(state, { flush: true, guard: sendGuard });
+      durableGuard = this.store.captureDurableGuard(state);
     } catch (err) {
       state.inflightOp = undefined;
       this.unmarkIds(state, ids.filter((id) => !state.cancelledInputIds.has(id)));
@@ -884,6 +1049,7 @@ class RelayBroker {
         expectedTurnId: targetTurnId,
         clientUserMessageId: clientId,
         timeoutMs: this.rpcTimeoutMs,
+        sendGuard,
       });
     } catch (err) {
       steerErr = err;
@@ -949,6 +1115,7 @@ class RelayBroker {
     if (!id) throw new Error('codex_relay_step requires a child session id');
     this.verifyChild(id, exec);
     const admittedState = this.ensureSession(id);
+    const receipt = admittedState.adapterCallReceipt;
     const genAtAdmission = admittedState.generation;
     const sessionAtAdmission = this.sessionOf(id);
     const admittedMessages = [...(messages || sessionAtAdmission?.deriveMessages?.() || [])];
@@ -975,33 +1142,53 @@ class RelayBroker {
       }
 
       const session = this.sessionOf(id);
+      if (state.liveSession && state.liveSession !== session) {
+        state.authority = undefined;
+        state.loadedFromStore = false;
+      }
+      state.liveSession = session;
       const effectiveMessages = messages || (typeof session?.deriveMessages === 'function' ? session.deriveMessages() : []);
       state.lastEffectiveMessages = effectiveMessages;
-      const cwd = this.confineCwd(state.header?.cwd);
+      let cwd;
       const signal = exec?.signal;
       const genAtEntry = genAtAdmission;
 
       try {
         await this.hydrateState(state);
         this.assertGeneration(state, genAtEntry, signal);
+        const policy = this.policy.read(state);
+        cwd = policy.cwd;
+        state.header = this.sessionHeader(id);
         const runtime = this.ensureRuntime(id);
-        runtime.controller.config.sandbox = this.effectiveSandbox(id);
+        runtime.controller.config.sandbox = policy.mode;
+        runtime.controller.config.workspaceRoots = [cwd];
 
         if (signal?.aborted || state.abortRequested) return this.finishAbortedStep(state, state.lastTurnId);
 
         // If child was previously stopped (phase 'aborted'), new un-cancelled input
         // can continue it on the same Codex thread; without new input keep it aborted.
-        if (state.phase === 'aborted') {
+        if (state.phase === 'aborted' && !state.threadId) {
           const pendingAfterStop = this.pendingInputs(state, effectiveMessages).pending;
           if (!pendingAfterStop.length && state.phase === 'aborted' && !state.inflightOp) {
-            return {
+            state.lastResult = {
               status: 'aborted',
               text: state.finalText || 'Codex turn was interrupted.',
               threadId: state.threadId || undefined,
               turnId: state.lastTurnId || undefined,
             };
+            this.markAuthority(state);
+            return state.lastResult;
           }
           state.phase = 'idle';
+        }
+
+        if (state.policyStopPending && !await this.stopForPolicyChange(state, runtime, cwd, signal)) {
+          if (!state.uncertainSince) state.uncertainSince = Date.now();
+          if (Date.now() - state.uncertainSince > this.uncertainBudgetMs) return {
+            status: 'failed', text: 'The previous policy turn could not be confirmed stopped within the reconciliation budget. New input remains pending.',
+            threadId: state.threadId || undefined, turnId: state.lastTurnId || undefined,
+          };
+          return this.uncertainResult(state);
         }
 
         // Reconcile uncertain phase or write-ahead inflight intent first.
@@ -1034,31 +1221,20 @@ class RelayBroker {
             }
             return this.uncertainResult(state);
           }
-          state.uncertainSince = 0;
-          if (state.phase === 'running' && state.activeTurnId) {
-            await this.waitSlice(state, state.activeTurnId, signal);
-            this.assertGeneration(state, genAtEntry, signal);
-            if (signal?.aborted || state.abortRequested) return this.finishAbortedStep(state, state.activeTurnId);
-            const report = runtime.controller.report(state.threadId, state.activeTurnId);
-            const unsubmitted = this.pendingInputs(state, effectiveMessages).pending;
-            if (report.status !== 'inProgress' && unsubmitted.length === 0) {
-              return this.finishStepSnapshot(state, report, signal);
-            }
-            if (report.status === 'inProgress' && unsubmitted.length === 0) {
-              return this.finishStepSnapshot(state, report, signal);
-            }
-            if (report.status !== 'inProgress') {
-              state.activeTurnId = null;
-              state.phase = report.status === 'completed' ? 'completed' : 'idle';
-              state.finalText = state.finalText || cleanFinalText(report);
-            }
-          }
         }
 
         if (state.threadId) {
           await this.resumeBoundThread(state, runtime, cwd, null);
           this.assertGeneration(state, genAtEntry, signal);
+          if (!await this.recoverAuthority(state, runtime, signal)) {
+            if (!state.uncertainSince) state.uncertainSince = Date.now();
+            if (Date.now() - state.uncertainSince > this.uncertainBudgetMs) {
+              return { status: 'failed', text: 'Codex turn history could not be verified within the reconciliation budget.', threadId: state.threadId };
+            }
+            return this.uncertainResult(state);
+          }
         }
+        state.uncertainSince = 0;
 
         // Unified bounded action loop for one relay step:
         // Each iteration either waits on an active turn, steers pending input into
@@ -1080,11 +1256,13 @@ class RelayBroker {
             const kind = m?.source?.kind;
             return kind === undefined || kind === 'user' || kind === 'agent-message';
           })) {
-            return {
+            state.lastResult = {
               status: 'yield-turn',
               text: 'Yielding turn to deliver your queued message to the running Codex worker.',
               threadId: state.threadId || undefined,
             };
+            this.markAuthority(state);
+            return state.lastResult;
           }
 
           let activeTurnId = await this.findActiveTurnId(state, runtime, cwd);
@@ -1097,7 +1275,7 @@ class RelayBroker {
             if (!pendingNow.length) {
               // Nothing new from the lead: if we are already idle after an active
               // turn this call steered/waited on, report that turn's settled outcome.
-              if (iter > 0 && state.lastTurnId) {
+              if (state.lastTurnId && state.phase !== 'aborted') {
                 const report = runtime.controller.report(state.threadId, state.lastTurnId);
                 if (report && report.status && report.status !== 'inProgress') {
                   return this.finishStepSnapshot(state, report, signal);
@@ -1121,7 +1299,12 @@ class RelayBroker {
             }
             state.header.cwd = cwd;
             if (!state.threadId) {
-              state.threadId = await runtime.controller.startThread({ cwd }, { agent: exec?.agent });
+              const creationPolicy = this.policy.read(state);
+              runtime.controller.config.sandbox = creationPolicy.mode;
+              runtime.controller.config.workspaceRoots = [creationPolicy.cwd];
+              state.threadId = await runtime.controller.startThread({ cwd: creationPolicy.cwd,
+                sendGuard: this.policy.threadSendGuard(state, creationPolicy, genAtEntry, signal),
+              }, { agent: exec?.agent });
               state.turnsOnThread = 0;
               this.ensureDurableBound(state);
               this.assertGeneration(state, genAtEntry, signal);
@@ -1225,6 +1408,13 @@ class RelayBroker {
         if (this.disposed || state.generation !== genAtEntry || signal?.aborted || state.abortRequested || (err?.name === 'AbortError' && state.phase === 'aborted')) {
           return this.finishAbortedStep(state, state.lastTurnId);
         }
+        if (err?.name === 'RelayPolicyChangedError') {
+          state.authority = undefined;
+          if (state.policyStopPending && state.runtime) {
+            await this.stopForPolicyChange(state, state.runtime, cwd, signal).catch(() => {});
+          }
+          throw err;
+        }
         if (state.phase !== 'uncertain') {
           state.phase = 'failed';
           state.lastResult = { status: 'failed', error: String(err?.message || err) };
@@ -1232,7 +1422,21 @@ class RelayBroker {
         }
         throw err;
       }
+    }).then((result) => {
+      if (receipt && admittedState.adapterCallReceipt === receipt && result?.status === 'failed' && !this.adapterSnapshot(id)) {
+        // A failed recovery operation cannot certify the worker's terminal state.
+        // Keep its exact result on the current call receipt so the adapter stops.
+        receipt.operationFailure = Object.freeze(Object.fromEntries(
+          ['threadId', 'turnId', 'status', 'text'].map((key) => [key, result[key]])));
+      }
+      return result;
     }).finally(() => {
+      if (receipt && admittedState.adapterCallReceipt === receipt && receipt.session === this.sessionOf(id)) {
+        receipt.finished = true;
+        receipt.runtime = admittedState.runtime;
+        receipt.controller = admittedState.runtime?.controller;
+        receipt.clientGeneration = admittedState.runtime?.client?.generation;
+      }
       signalAtAdmission?.removeEventListener('abort', onAbort);
       admittedState.pendingStepInputs.delete(admittedInputs);
     });
@@ -1240,7 +1444,7 @@ class RelayBroker {
 
   async findActiveTurnId(state, runtime, cwd) {
     if (!state.threadId) return null;
-    await runtime.controller.ensureLoaded(state.threadId, { cwd }, null);
+    await this.resumeBoundThread(state, runtime, cwd, null);
     const s = runtime.controller.threads.get(state.threadId);
     if (s?.status === 'inProgress' && (s.activeTurnId || s.turnId)) return s.activeTurnId || s.turnId;
     // Only query server when local controller believes thread is idle but we
@@ -1253,9 +1457,8 @@ class RelayBroker {
   }
 
   idleSnapshot(state, cwd) {
-    const text = state.phase === 'aborted'
-      ? 'Codex turn was interrupted.'
-      : (state.finalText || cleanFinalText(state.lastResult || {}));
+    const text = state.finalText && state.finalTurnId === state.lastTurnId ? state.finalText
+      : (state.phase === 'aborted' ? 'Codex turn was interrupted.' : cleanFinalText(state.lastResult || {}));
     const status = state.phase === 'failed'
       ? 'failed'
       : (state.phase === 'aborted' ? 'aborted' : 'completed');
@@ -1268,6 +1471,7 @@ class RelayBroker {
       sandbox: this.effectiveSandbox(state.sessionId),
     };
     state.lastResult = out;
+    this.markAuthority(state);
     this.persistLight(state);
     return out;
   }
@@ -1364,6 +1568,8 @@ class RelayBroker {
     state.phase = confirmation.stopped ? 'aborted' : 'uncertain';
     if (confirmation.stopped) {
       state.activeTurnId = null;
+      state.policyStopPending = false;
+      state.turnPolicy = undefined;
       state.finalText = 'Codex turn was interrupted.';
     }
     state.abortRequested = false;
@@ -1397,7 +1603,7 @@ class RelayBroker {
 
   finishStepSnapshot(state, report, signal) {
     this.drainBlockingQuestions(state.sessionId);
-    if (signal?.aborted || state.phase === 'aborted') {
+    if (signal?.aborted || state.abortRequested) {
       return this.finishAbortedStep(state, report?.turn_id || state.lastTurnId);
     }
     if (report.status === 'inProgress' || report.status === 'waitingForInput') {
@@ -1415,6 +1621,7 @@ class RelayBroker {
       if (!state.currentTurnStartedAt) state.currentTurnStartedAt = Date.now();
       out.elapsedMs = Date.now() - state.currentTurnStartedAt;
       state.lastResult = out;
+      this.markAuthority(state);
       this.persistLight(state);
       return out;
     }
@@ -1423,9 +1630,11 @@ class RelayBroker {
     // Keep cancelledInputIds until new un-cancelled work is submitted; pendingInputs
     // already ignores cancelled ids. Reset only when a new turn actually starts.
     if (report.status === 'completed') state.phase = 'completed';
-    else if (report.status === 'interrupted') state.phase = 'aborted';
+    else if (report.status === 'interrupted' || report.status === 'aborted') state.phase = 'aborted';
     else state.phase = 'failed';
     state.finalText = cleanFinalText(report);
+    state.finalTurnId = report.turn_id || state.lastTurnId || null;
+    state.lastTurnId = state.finalTurnId;
     state.updatedAt = new Date().toISOString();
     const out = {
       status: state.phase === 'completed' ? 'completed' : state.phase === 'aborted' ? 'aborted' : 'failed',
@@ -1439,13 +1648,14 @@ class RelayBroker {
       changedFiles: report.changed_files || [],
     };
     state.lastResult = out;
+    this.markAuthority(state);
     this.store.persist(state).catch(() => {});
     return out;
   }
 
   recordFinal(sessionId, text) {
     const state = this.ensureSession(sessionId);
-    state.finalText = text;
+    state.displayText = text;
     state.updatedAt = new Date().toISOString();
     this.persistLight(state);
     return state;
@@ -1481,9 +1691,11 @@ class RelayBroker {
       processedIds: [...state.processedIds].slice(-2000),
       cancelledInputIds: [...state.cancelledInputIds],
       interruptPending: Boolean(state.interruptPending),
+      policyStopPending: Boolean(state.policyStopPending),
       processedCount: state.processedCount,
       inflightOp: state.inflightOp,
       finalText: state.finalText || undefined,
+      finalTurnId: state.finalTurnId || undefined,
       result: state.lastResult || undefined,
       createdAt: state.createdAt,
       updatedAt: state.updatedAt,

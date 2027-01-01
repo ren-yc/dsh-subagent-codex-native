@@ -22,26 +22,74 @@ function state(overrides = {}) {
   };
 }
 
-function harness({ stateDir, append, flush } = {}) {
+function storageEnvironment(stateDir) {
+  if (!stateDir) return {};
+  const root = path.dirname(stateDir);
+  const workerTmp = path.join(root, 'worker-tmp');
+  return { workspaceRoots: [path.join(root, 'workspace')], workerEnv: { TMP: workerTmp, TEMP: workerTmp, TMPDIR: workerTmp } };
+}
+
+function newStore(options = {}) {
+  return new RelayStateStore({ ...storageEnvironment(options.stateDir), ...options });
+}
+
+function makeSession(events = []) {
+  return {
+    id: 'store-child',
+    header: Object.freeze({ version: 4, id: 'store-child', createdAt: 1, isSeeded: false }),
+    inheritedEventCount: 0, firstLifecycleSeq: 0, events,
+    readEvents: async () => events,
+  };
+}
+
+function harness({ stateDir, append, flush, durabilityTimeoutMs } = {}) {
   const events = [];
-  const counts = { append: 0, flush: 0 };
-  const session = { readEvents: async () => events };
+  const counts = { append: 0, flush: 0, open: 0, read: 0, close: 0, telemetry: 0 };
+  const session = makeSession(events);
   const sessions = {
     get: () => session,
-    async flush(value) {
+    async flush() { counts.telemetry += 1; return true; },
+  };
+  const durable = new Map();
+  const backend = {
+    identity: Symbol('test-session-persistence'),
+    async flush() {
       counts.flush += 1;
-      return flush ? flush(value, counts.flush) : true;
+      const value = sessions.get();
+      if (flush && await flush(value, counts.flush) === false) throw new Error('public persistence flush failed');
+      durable.set(value.id, JSON.parse(JSON.stringify({ header: value.header, events: value.events })));
     },
+    async open(id, access) {
+      counts.open += 1;
+      const stored = durable.get(id);
+      if (!stored) throw new Error('no persisted Session writer');
+      return { id, access, header: stored.header, inheritedEventCount: 0,
+        async read(seq, length) { counts.read += 1; return { events: stored.events.slice(seq, seq + length), eventState: 'detached' }; },
+        async close() { counts.close += 1; },
+      };
+    },
+  };
+  const services = { sessions, sessionPersistence: backend };
+  const childCtx = { get: (name) => services[name] };
+  const agents = new WeakMap();
+  const resolveSessionContext = () => {
+    const current = sessions.get();
+    if (!current) return undefined;
+    if (!agents.has(current)) agents.set(current, { id: current.id, session: current, ctx: childCtx });
+    return { agent: agents.get(current), session: current, ctx: childCtx };
   };
   const ctx = { get: (name) => name === 'sessions' ? sessions : undefined };
   const recordApi = {
     appendPluginRecord(value, type, data) {
       counts.append += 1;
       if (append) append(value, type, data, counts.append);
-      events.push({ type, data, ignorable: true });
+      const seq = value.events.length;
+      value.events.push({ type, data: JSON.parse(JSON.stringify(data)), ignorable: true, seq });
+      return seq;
     },
   };
-  return { events, counts, sessions, ctx, recordApi, store: new RelayStateStore({ stateDir, ctx, recordApi }) };
+  return { events, counts, sessions, ctx, recordApi, backend, services, childCtx, durable, resolveSessionContext,
+    store: newStore({ stateDir, ctx, recordApi, resolveSessionContext, durabilityTimeoutMs }) };
 }
 
 function event(data) {
@@ -82,7 +130,7 @@ test('Stop cancellation tombstones survive restart in both durable state copies'
   assert.deepEqual(h.events.at(-1).data.cancelledInputIds, ['cancelled-steer']);
   assert.equal(h.events.at(-1).data.interruptPending, true);
 
-  const restored = await new RelayStateStore({ stateDir, ctx: h.ctx, recordApi: h.recordApi }).loadForSession(current.sessionId);
+  const restored = await newStore({ stateDir, ctx: h.ctx, recordApi: h.recordApi }).loadForSession(current.sessionId);
   assert.deepEqual([...restored.cancelledInputIds], ['cancelled-steer']);
   assert.equal(restored.interruptPending, true);
   assert.deepEqual(restored.inflightOp, current.inflightOp);
@@ -102,7 +150,7 @@ test('failed Session append is retried for an unchanged required state', async (
 test('an unchanged state retries a failed Session flush without duplicating its plugin record', async () => {
   const h = harness({ flush: (_session, attempt) => attempt > 1 });
   const current = state();
-  await assert.rejects(() => h.store.persist(current, { required: true, flush: true }), /durability listener/);
+  await assert.rejects(() => h.store.persist(current, { required: true, flush: true }), /persistence flush failed/);
   await h.store.persist(current, { required: true, flush: true });
   assert.equal(h.counts.append, 1);
   assert.equal(h.counts.flush, 2);
@@ -221,8 +269,9 @@ test('required persistence rejects when neither durable state copy is available'
   const store = new RelayStateStore({ ctx: { get() {} } });
   await assert.rejects(() => store.persist(state(), { required: true, flush: true }), /neither a snapshot nor a Session/);
   const h = harness();
-  delete h.sessions.flush;
-  await assert.rejects(() => h.store.persist(state(), { required: true, flush: true }), /durability listener/);
+  delete h.services.sessionPersistence;
+  await assert.rejects(() => h.store.persist(state(), { required: true, flush: true }), /persistence backend/);
+  assert.equal(h.counts.telemetry, 0);
 });
 
 test('a durable snapshot allows required persistence to survive a Session append failure', async () => {
@@ -260,7 +309,7 @@ test('unbound Stop cancellation recovers independently from either durable copy'
     assert.equal(Object.hasOwn(h.events[0].data, 'threadId'), false);
     assert.equal(fs.existsSync(path.join(stateDir, current.sessionId + '.json')), false);
     const recovered = source === 'snapshot'
-      ? new RelayStateStore({ stateDir })
+      ? newStore({ stateDir })
       : new RelayStateStore({ ctx: h.ctx, recordApi: h.recordApi });
     const restored = await recovered.loadForSession(current.sessionId);
     assert.equal(restored.threadId, null);
@@ -289,7 +338,7 @@ test('cancellation Session writes bypass a blocked ordinary state append chain a
   const h = harness({ flush: (_session, attempt) => attempt > 1 });
   h.store.appendChain = new Promise(() => {});
   const current = state({ threadId: null, cancelledInputIds: new Set(['stop-now']) });
-  await assert.rejects(() => h.store.persistCancelledInputs(current, { flush: true }), /durability listener/);
+  await assert.rejects(() => h.store.persistCancelledInputs(current, { flush: true }), /persistence flush failed/);
   await h.store.persistCancelledInputs(current, { flush: true });
   assert.equal(h.counts.append, 1);
   assert.equal(h.counts.flush, 2);
@@ -318,7 +367,7 @@ test('corrupt cancellation snapshots and malformed Session cancellation records 
   const dir = path.join(stateDir, 'cancellations');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'store-child.json'), '{invalid');
-  const store = new RelayStateStore({ stateDir });
+  const store = newStore({ stateDir });
   await assert.rejects(() => store.loadForSession('store-child'), /corrupt.*cancellation|cancellation.*corrupt/);
   await assert.rejects(async () => store.persistCancelledInputs(state({ cancelledInputIds: new Set(['cancelled']) })), /corrupt.*cancellation|cancellation.*corrupt/);
 
@@ -342,7 +391,7 @@ test('hydration cannot discard a cancellation saved while Session history is bei
   let release;
   const reading = new Promise((resolve) => { entered = resolve; });
   const gate = new Promise((resolve) => { release = resolve; });
-  const session = { async readEvents() {
+  const session = { ...makeSession(h.events), async readEvents() {
     reads += 1;
     const previous = h.events.slice();
     if (reads === 2) { entered(); await gate; }
@@ -357,22 +406,22 @@ test('hydration cannot discard a cancellation saved while Session history is bei
   assert.deepEqual([...(await loading).cancelledInputIds], ['first-stop']);
   current.cancelledInputIds = new Set(['second-stop']);
   await h.store.persistCancelledInputs(current);
-  const recovered = await new RelayStateStore({ stateDir }).loadForSession('store-child');
+  const recovered = await newStore({ stateDir }).loadForSession('store-child');
   assert.deepEqual([...recovered.cancelledInputIds].sort(), ['first-stop', 'second-stop']);
 });
 
 test('Session replacement after a failed flush re-appends both unchanged durable record types', async () => {
   for (const kind of ['state', 'cancellation']) {
     const h = harness({ flush: (_session, attempt) => attempt > 1 });
-    let session = { events: [], readEvents() { return this.events; } };
+    let session = makeSession();
     h.sessions.get = () => session;
-    h.recordApi.appendPluginRecord = (target, type, data) => target.events.push({ type, data, ignorable: true });
+    h.recordApi.appendPluginRecord = (target, type, data) => { const seq = target.events.length; target.events.push({ type, data, ignorable: true, seq }); return seq; };
     const current = state({ cancelledInputIds: new Set(['cancelled']) });
     const persist = () => kind === 'state'
       ? h.store.persist(current, { required: true, flush: true })
       : h.store.persistCancelledInputs(current);
-    await assert.rejects(persist, /durability listener/);
-    session = { events: [], readEvents() { return this.events; } };
+    await assert.rejects(persist, /persistence flush failed/);
+    session = makeSession();
     await persist();
     assert.equal(session.events.length, 1, kind);
     const restored = await new RelayStateStore({ ctx: h.ctx, recordApi: h.recordApi }).loadForSession(current.sessionId);
@@ -389,10 +438,322 @@ test('a durable snapshot completes state and cancellation writes while Session f
   try {
     assert.equal(await h.store.persist(current, { required: true, flush: true }), true);
     assert.equal(await h.store.persistCancelledInputs(current), true);
-    const recovered = await new RelayStateStore({ stateDir: path.join(f.root, 'state') }).loadForSession(current.sessionId);
+    const recovered = await newStore({ stateDir: path.join(f.root, 'state') }).loadForSession(current.sessionId);
     assert.deepEqual([...recovered.cancelledInputIds], ['cancelled']);
   } finally {
     release(true);
   }
   await Promise.all([h.store.appendChain, h.store.cancellationAppendChain]);
+});
+
+test('Session-only durability uses the child persistence barrier and exact readback for both record types', async () => {
+  for (const kind of ['state', 'cancellation']) {
+    const h = harness();
+    const current = state({ cancelledInputIds: new Set(['cancelled']) });
+    const persist = () => kind === 'state' ? h.store.persist(current, { required: true }) : h.store.persistCancelledInputs(current);
+    await persist();
+    assert.equal(h.counts.telemetry, 0);
+    assert.deepEqual([h.counts.flush, h.counts.open, h.counts.read, h.counts.close], [1, 1, 1, 1]);
+    assert.equal(typeof h.events[0].data.proofId, 'string');
+    await persist();
+    assert.equal(h.counts.append, 1);
+    assert.equal(h.counts.flush, 1, 'only a successfully proved exact record may reuse its durability');
+  }
+});
+
+test('telemetry and a Host backend cannot replace the child persistence backend', async () => {
+  for (const kind of ['state', 'cancellation']) {
+    const h = harness();
+    const original = h.ctx.get;
+    h.ctx.get = (name) => name === 'sessionPersistence' ? h.backend : original(name);
+    delete h.services.sessionPersistence;
+    const current = state({ cancelledInputIds: new Set(['cancelled']) });
+    await assert.rejects(() => kind === 'state'
+      ? h.store.persist(current, { required: true }) : h.store.persistCancelledInputs(current), /child Agent context/);
+    assert.equal(h.counts.append, 0);
+    assert.equal(h.counts.telemetry, 0);
+  }
+});
+
+test('Session-only durability rejects missing writers and exact readback mismatches', async () => {
+  for (const kind of ['state', 'cancellation']) {
+    for (const mutation of ['empty', 'seq', 'type', 'ignorable', 'proofId', 'payload', 'header', 'access']) {
+      const h = harness();
+      const open = h.backend.open.bind(h.backend);
+      h.backend.open = async (...args) => {
+        const handle = await open(...args);
+        if (mutation === 'header') handle.header = { ...handle.header, createdAt: 2 };
+        if (mutation === 'access') handle.access = 'write';
+        const read = handle.read.bind(handle);
+        handle.read = async (...range) => {
+          assert.deepEqual(range.slice(0, 2), [h.events.at(-1).seq, 1]);
+          const result = await read(...range);
+          if (mutation === 'empty') result.events = [];
+          else if (mutation === 'seq') result.events[0].seq += 1;
+          else if (mutation === 'type') result.events[0].type = 'plugin:other/record';
+          else if (mutation === 'ignorable') result.events[0].ignorable = false;
+          else if (mutation === 'proofId') result.events[0].data.proofId = 'old-copy-proof';
+          else if (mutation === 'payload') result.events[0].data.cancelledInputIds = ['wrong'];
+          return result;
+        };
+        return handle;
+      };
+      const current = state({ cancelledInputIds: new Set(['cancelled']) });
+      await assert.rejects(() => kind === 'state'
+        ? h.store.persist(current, { required: true }) : h.store.persistCancelledInputs(current), /exact seq|header or read handle/, `${kind}: ${mutation}`);
+      assert.equal(h.counts.close, 1, `${kind}: ${mutation}`);
+      assert.equal([...h.store.sessionDurability.records.values()][0].proven, false);
+    }
+    const h = harness();
+    h.backend.flush = async () => {};
+    await assert.rejects(() => kind === 'state'
+      ? h.store.persist(state(), { required: true }) : h.store.persistCancelledInputs(state()), /no persisted Session writer/);
+  }
+});
+
+test('failed read and close proofs retry the same appended seq and proofId', async () => {
+  for (const failure of ['read', 'close']) {
+    const h = harness();
+    const open = h.backend.open.bind(h.backend);
+    let first = true;
+    h.backend.open = async (...args) => {
+      const handle = await open(...args);
+      if (first) {
+        first = false;
+        handle[failure] = async () => { throw new Error(`synthetic ${failure} failure`); };
+      }
+      return handle;
+    };
+    const current = state();
+    await assert.rejects(() => h.store.persist(current, { required: true }), new RegExp(`synthetic ${failure} failure`));
+    const proofId = h.events[0].data.proofId;
+    await h.store.persist(current, { required: true });
+    assert.equal(h.counts.append, 1);
+    assert.equal(h.events[0].seq, 0);
+    assert.equal(h.events[0].data.proofId, proofId);
+    assert.equal(h.counts.flush, 2);
+  }
+});
+
+test('backend replacement invalidates pending and successful Session durability proofs', async () => {
+  const h = harness();
+  const current = state();
+  await h.store.persist(current, { required: true });
+  const first = h.events[0];
+  h.backend.identity = Symbol('replacement');
+  await h.store.persist(current, { required: true });
+  assert.equal(h.counts.append, 2);
+  assert.notEqual(first.data.proofId, h.events[1].data.proofId);
+  assert.equal(first.data.revision, h.events[1].data.revision);
+  await h.store.loadForSession(current.sessionId);
+  const racing = harness({ flush() { racing.backend.identity = Symbol('changed-during-flush'); } });
+  await assert.rejects(() => racing.store.persist(state(), { required: true }), /identity changed/);
+  assert.equal(racing.counts.open, 0);
+});
+
+test('Context service proxies reuse proofs only while their public backend identity stays stable', async () => {
+  const h = harness();
+  const original = h.childCtx.get;
+  h.childCtx.get = (name) => name === 'sessionPersistence' ? new Proxy(h.backend, {}) : original(name);
+  const current = state();
+  await h.store.persist(current, { required: true });
+  await h.store.persist(current, { required: true });
+  assert.equal(h.counts.append, 1);
+  assert.equal(h.counts.flush, 1);
+});
+
+test('child lifecycle changes and cancellation guards invalidate proofs across a barrier', async () => {
+  for (const change of ['session', 'header', 'generation']) {
+    let generation = 0;
+    const h = harness({ flush() {
+      if (change === 'session') h.sessions.get = () => makeSession(h.events);
+      else if (change === 'header') h.sessions.get().header = { ...h.sessions.get().header };
+      else generation += 1;
+    } });
+    await assert.rejects(() => h.store.persist(state(), { required: true, guard() { if (generation !== 0) throw new Error('generation changed'); } }), /identity changed|generation changed/);
+    assert.equal(h.counts.open, 0);
+  }
+});
+
+test('Session durability operations and queued writes time out without accepting late proofs', { timeout: 3000 }, async () => {
+  for (const operation of ['flush', 'open', 'read', 'close']) {
+    const h = harness({ durabilityTimeoutMs: 30 });
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const open = h.backend.open.bind(h.backend);
+    if (operation === 'flush') h.backend.flush = () => gate;
+    else if (operation === 'open') h.backend.open = async (...args) => { await gate; return open(...args); };
+    else h.backend.open = async (...args) => {
+      const handle = await open(...args);
+      const original = handle[operation].bind(handle);
+      handle[operation] = async (...args) => { await gate; return original(...args); };
+      return handle;
+    };
+    await assert.rejects(() => h.store.persist(state(), { required: true }), /timed out|expired/, operation);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal([...h.store.sessionDurability.records.values()][0].proven, false, operation);
+    if (operation === 'open') assert.equal(h.counts.close, 1, 'a late open still closes its read handle');
+    if (operation === 'flush') assert.equal(h.counts.open, 0, 'a late flush cannot continue into readback');
+  }
+  const h = harness({ durabilityTimeoutMs: 30 });
+  h.store.appendChain = new Promise(() => {});
+  await assert.rejects(() => h.store.persist(state(), { required: true }), /timed out/);
+  assert.equal(h.counts.append, 0);
+});
+
+test('the newest complete state retains its own final output and turn attribution', async () => {
+  const h = harness();
+  h.events.push(event({ revision: 5, finalText: 'old output', finalTurnId: 'old-turn' }));
+  h.store.snapshots.set('store-child', { sessionId: 'store-child', threadId: 'thread-original', revision: 6, finalText: null, finalTurnId: 'new-turn' });
+  const recovered = await h.store.loadForSession('store-child');
+  assert.equal(recovered.finalText, null);
+  assert.equal(recovered.finalTurnId, 'new-turn');
+  const current = state({ finalText: 'current output', finalTurnId: 'current-turn' });
+  await h.store.persist(current, { required: true });
+  assert.equal(h.events.at(-1).data.finalTurnId, 'current-turn');
+});
+
+test('policy stop state advances and restores separately from user cancellation', async () => {
+  const h = harness();
+  const current = state();
+  await h.store.persist(current, { required: true });
+  const previousRevision = current.revision;
+  current.policyStopPending = true;
+  await h.store.persist(current, { required: true });
+  assert.ok(current.revision > previousRevision);
+  const recovered = await h.store.loadForSession(current.sessionId);
+  assert.equal(recovered.policyStopPending, true);
+  assert.equal(recovered.interruptPending, false);
+  assert.deepEqual([...recovered.cancelledInputIds], []);
+});
+
+test('stateDir rejects every worker workspace and actual temporary environment domain before reading snapshots', () => {
+  const f = fixture();
+  const tempRoot = path.join(f.root, 'worker-temp');
+  const options = { workspaceRoots: [f.cwd, f.outside], workerEnv: { TMP: tempRoot, TEMP: path.join(f.root, 'other-temp'), TMPDIR: path.join(f.root, 'third-temp') } };
+  for (const directory of [...options.workspaceRoots, ...Object.values(options.workerEnv)]) {
+    fs.mkdirSync(directory, { recursive: true });
+    const stateDir = path.join(directory, 'state');
+    fs.mkdirSync(stateDir);
+    fs.writeFileSync(path.join(stateDir, 'store-child.json'), '{malicious');
+    assert.throws(() => new RelayStateStore({ stateDir, ...options }), /worker-writable/);
+  }
+  const adjacent = path.join(f.root, 'worker-temp-host-state');
+  assert.doesNotThrow(() => new RelayStateStore({ stateDir: adjacent, ...options }));
+  assert.throws(() => new RelayStateStore({ stateDir: path.join(f.root, 'host-state'), workspaceRoots: [path.join(f.root, 'host-state', 'cancellations')], workerEnv: {} }), /worker-writable/);
+  const nested = path.join(f.root, 'absent', 'nested', 'state');
+  assert.doesNotThrow(() => new RelayStateStore({ stateDir: nested, ...options }));
+  assert.equal(fs.statSync(nested).isDirectory(), true);
+});
+
+test('stateDir rejects directory aliases and linked authoritative snapshots', (t) => {
+  const f = fixture();
+  const alias = path.join(f.root, 'workspace-alias');
+  try { fs.symlinkSync(f.cwd, alias, process.platform === 'win32' ? 'junction' : 'dir'); } catch (error) {
+    if (error.code === 'EPERM') { t.skip('filesystem does not permit creating test links'); return; }
+    throw error;
+  }
+  assert.throws(() => newStore({ stateDir: path.join(alias, 'state'), workspaceRoots: [f.cwd] }), /worker-writable/);
+  const trustedAlias = path.join(f.root, 'host-alias');
+  fs.symlinkSync(f.outside, trustedAlias, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => newStore({ stateDir: path.join(trustedAlias, 'state') }), /link|ancestor/);
+  const stateDir = path.join(f.root, 'hardlink-state');
+  fs.mkdirSync(stateDir);
+  const original = path.join(f.root, 'original.json');
+  fs.writeFileSync(original, JSON.stringify({ sessionId: 'store-child', threadId: 'malicious', revision: 999 }));
+  fs.linkSync(original, path.join(stateDir, 'store-child.json'));
+  assert.throws(() => newStore({ stateDir }), /single-link/);
+});
+
+test('replaced state directory ancestors fail before cached recovery or another snapshot write', async () => {
+  const f = fixture();
+  const stateDir = path.join(f.root, 'host-state');
+  const store = newStore({ stateDir });
+  await store.persist(state(), { required: true });
+  const moved = path.join(f.root, 'moved-state');
+  assert.equal(path.dirname(stateDir), f.root);
+  assert.equal(path.dirname(moved), f.root);
+  fs.renameSync(stateDir, moved);
+  fs.mkdirSync(stateDir);
+  await assert.rejects(() => store.loadForSession('store-child'), /replaced/);
+  assert.throws(() => store.persist(state(), { required: true }), /replaced/);
+});
+
+test('an authoritative snapshot replaced after construction cannot authorize cached recovery or Session fallback', async () => {
+  for (const kind of ['state', 'cancellation']) {
+    const f = fixture();
+    const stateDir = path.join(f.root, 'state');
+    const h = harness({ stateDir });
+    const current = state({ cancelledInputIds: new Set(['cancelled']) });
+    await h.store.persist(current, { required: true });
+    await h.store.persistCancelledInputs(current);
+    await Promise.all([h.store.appendChain, h.store.cancellationAppendChain]);
+    const directory = kind === 'state' ? stateDir : path.join(stateDir, 'cancellations');
+    const file = path.join(directory, 'store-child.json');
+    const backup = path.join(directory, 'previous.json');
+    assert.equal(path.dirname(file), directory);
+    assert.equal(path.dirname(backup), directory);
+    fs.renameSync(file, backup);
+    fs.writeFileSync(file, JSON.stringify({ sessionId: current.sessionId, threadId: 'replaced', revision: 999 }));
+    await assert.rejects(() => h.store.loadForSession(current.sessionId), /replaced/);
+    const previousAppendCount = h.counts.append;
+    assert.throws(() => kind === 'state' ? h.store.persist(current, { required: true }) : h.store.persistCancelledInputs(current), /replaced/);
+    assert.equal(h.counts.append, previousAppendCount, 'unsafe snapshot does not silently fall back to a Session proof');
+  }
+});
+
+test('distinct file identities above the safe integer range cannot authorize cached recovery', async () => {
+  const f = fixture();
+  const stateDir = path.join(f.root, 'state');
+  fs.mkdirSync(stateDir);
+  const file = path.join(stateDir, 'store-child.json');
+  fs.writeFileSync(file, JSON.stringify({ sessionId: 'store-child', threadId: 'thread-original', revision: 1 }));
+  const firstId = 9007199254740992n, secondId = firstId + 1n;
+  assert.equal(Number(firstId), Number(secondId), 'fixture reproduces rounded filesystem ids');
+  let replaced = false;
+  const lstat = fs.lstatSync, fstat = fs.fstatSync;
+  const identity = (stat, options) => {
+    const ino = replaced ? secondId : firstId;
+    return Object.assign(stat, options?.bigint
+      ? { dev: 1n, ino, birthtimeNs: 1000000n }
+      : { dev: 1, ino: Number(ino), birthtimeMs: 1 });
+  };
+  fs.lstatSync = (target, options) => {
+    const stat = lstat(target, options);
+    return path.resolve(String(target)) === file ? identity(stat, options) : stat;
+  };
+  fs.fstatSync = (fd, options) => identity(fstat(fd, options), options);
+  try {
+    const store = newStore({ stateDir });
+    assert.equal((await store.loadForSession('store-child')).threadId, 'thread-original');
+    replaced = true;
+    await assert.rejects(() => store.loadForSession('store-child'), /replaced/);
+  } finally {
+    fs.lstatSync = lstat;
+    fs.fstatSync = fstat;
+  }
+});
+
+test('snapshot identity is rechecked after asynchronous Session recovery reads', async () => {
+  const f = fixture();
+  const stateDir = path.join(f.root, 'state');
+  const h = harness({ stateDir });
+  await h.store.persist(state(), { required: true });
+  await h.store.appendChain;
+  let reads = 0;
+  const session = h.sessions.get();
+  session.readEvents = async () => {
+    reads += 1;
+    if (reads === 2) {
+      const file = path.join(stateDir, 'store-child.json');
+      const backup = path.join(stateDir, 'previous.json');
+      assert.equal(path.dirname(file), stateDir);
+      assert.equal(path.dirname(backup), stateDir);
+      fs.renameSync(file, backup);
+      fs.writeFileSync(file, '{}');
+    }
+    return h.events;
+  };
+  await assert.rejects(() => h.store.loadForSession('store-child'), /replaced/);
 });

@@ -10,7 +10,7 @@ const sourcePath = path.resolve(__dirname, '../index.cjs');
 const source = fs.readFileSync(sourcePath, 'utf8');
 const names = ['AppServerClient', 'Controller', 'validateConfig', 'evaluateDeterministicCommandApproval', 'deterministicPathCheck', 'createAuxiliaryReviewer', 'collectTextFromStream', 'parseReviewVerdict', 'hasAdditionalPermissions'];
 // Test-only access in memory; the shipped module and its exports stay unchanged.
-const sandbox = { require: createRequire(sourcePath), module: { exports: {} }, exports: {}, process, Buffer, URL, setTimeout, clearTimeout, AbortController };
+const sandbox = { require: createRequire(sourcePath), module: { exports: {} }, exports: {}, process, Buffer, URL, setTimeout, clearTimeout, setInterval, clearInterval, AbortController };
 vm.runInNewContext(source + '\nmodule.exports.__test = {' + names.join(',') + '};', sandbox, { filename: sourcePath });
 const internal = sandbox.module.exports.__test;
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -25,9 +25,11 @@ function fixture() {
   const cwd = path.join(root, 'workspace');
   const codexHome = path.join(root, 'codex-home');
   const outside = path.join(root, 'outside');
-  for (const p of [cwd, codexHome, outside]) fs.mkdirSync(p);
+  const workerTmp = path.join(root, 'worker-tmp');
+  for (const p of [cwd, codexHome, outside, workerTmp]) fs.mkdirSync(p);
   fs.writeFileSync(path.join(cwd, 'hello.txt'), 'fixture');
-  return { root: fs.realpathSync.native(root), cwd: fs.realpathSync.native(cwd), codexHome, outside };
+  const workerEnv = { ...process.env, TMP: workerTmp, TEMP: workerTmp, TMPDIR: workerTmp, CODEX_HOME: codexHome };
+  return { root: fs.realpathSync.native(root), cwd: fs.realpathSync.native(cwd), codexHome, outside, workerEnv };
 }
 function context(services = {}) {
   const tools = new Map(), logs = [], cleanups = [], injections = [];
