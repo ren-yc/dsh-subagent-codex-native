@@ -17,29 +17,22 @@ function apply(ctx) {
     parameters: {
       type: 'object',
       additionalProperties: false,
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['advance'],
-          description: 'Relay action requested by the deterministic relay adapter.',
-        },
-      },
+      properties: {},
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     isConcurrencySafe: () => false,
-    execute: async (args, exec) => {
+    execute: async (_args, exec) => {
       if (!exec || !exec.agent) {
         throw new Error('codex_relay_step requires a calling child Agent');
       }
       const visibleTools = tools.getAll(exec.agent).map((tool) => tool.name);
       const hiddenNames = ['bash', 'pwsh', 'read', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'workflow', 'run_code', 'skill', 'web_fetch'];
-      const hiddenToolsVisible = Object.fromEntries(hiddenNames.map((name) => [name, Boolean(tools.get(name, exec.agent))]));
-      return broker.probeStep({
-        agentId: exec.agent.id,
-        args: args && typeof args === 'object' ? args : {},
+      const hiddenToolsVisible = Object.fromEntries(hiddenNames.map((n) => [n, Boolean(tools.get(n, exec.agent))]));
+      return broker.step({
+        sessionId: exec.agent.id,
         exec,
         visibleTools,
         hiddenToolsVisible,

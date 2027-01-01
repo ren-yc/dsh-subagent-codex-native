@@ -2730,10 +2730,14 @@ function validateConfig(rawConfig) {
     approvalTimeoutMs = cfg.approvalTimeoutMs;
   }
   const relay = normalizeRelayConfig(cfg.relay);
+  const fixedVersion = cfg.launcher
+    ? (isNonEmptyString(cfg.fixedVersion) ? cfg.fixedVersion : '0.179.0')
+    : undefined;
   return {
     codexBin: isNonEmptyString(cfg.codexBin) ? cfg.codexBin : 'codex',
     launcher: isNonEmptyString(cfg.launcher) ? cfg.launcher : undefined,
     launcherPrefixArgs,
+    fixedVersion,
     workspaceRoots: realRoots,
     sandbox,
     networkAccess, // default true (network enabled)
@@ -2748,19 +2752,37 @@ function validateConfig(rawConfig) {
 function apply(ctx, rawConfig) {
   const config = validateConfig(rawConfig);
   ctx.logger?.info?.(`dsh-subagent-codex-native starting (auxiliary reviewer activates reactively when DSH 0.4 services are available; sandbox=${config.sandbox}, network=${config.networkAccess})`);
-  applyRelayHost(ctx, config);
 
   const client = new AppServerClient({
     codexBin: config.codexBin,
     launcher: config.launcher,
     prefixArgs: config.launcherPrefixArgs,
-    fixedVersion: config.launcher ? '0.179.0' : undefined,
+    fixedVersion: config.fixedVersion,
     clientName: config.clientName,
     extraArgs: config.extraArgs,
     defaultCwd: config.workspaceRoots[0],
   });
 
   const controller = new Controller({ config, client });
+  const relayHandle = applyRelayHost(ctx, config, {
+    deps: { AppServerClient, Controller },
+    shareAux(target) {
+      if (controller.hasAuxApproval()) target.setAuxReviewer(controller.reviewer);
+      else if (controller.auxState === 'broken') target.setAuxBroken(null, controller.auxError);
+    },
+  });
+  if (relayHandle) {
+    const originalSetAux = controller.setAuxReviewer.bind(controller);
+    controller.setAuxReviewer = (reviewer) => {
+      originalSetAux(reviewer);
+      relayHandle.shareAuxToWorkers();
+    };
+    const originalSetBroken = controller.setAuxBroken.bind(controller);
+    controller.setAuxBroken = (reviewer, error) => {
+      originalSetBroken(reviewer, error);
+      relayHandle.shareAuxToWorkers();
+    };
+  }
   const wsDesc = config.workspaceRoots.join(', ');
 
   const prefix = config.toolPrefix;

@@ -77,16 +77,25 @@ function relayPresetDefinition(relay) {
 
 /**
  * Register the relay host pieces on the Host plugin fiber.
- * Registers the deterministic adapter and the relay preset; the Codex
- * app-server broker will be added while the same service seam stays in place.
+ * Registers the deterministic adapter, relay preset, and Codex app-server broker.
  */
-function applyRelayHost(ctx, config) {
+function applyRelayHost(ctx, config, options = {}) {
   const relay = config.relay;
   if (!relay?.enabled) return;
   const logger = ctx.logger;
-  const broker = new RelayBroker({ config, logger, ctx });
+  const deps = options.deps || options;
+  const shareAux = typeof options.shareAux === 'function' ? options.shareAux : undefined;
+  const broker = new RelayBroker({ config, baseConfig: config, deps, logger, ctx, shareAux });
   ctx.provide(SERVICE_NAME, broker);
   ctx.effect(() => () => broker.dispose(), 'codex-native-relay.broker');
+
+  const runtimes = new Set();
+  const originalEnsure = broker.ensureRuntime.bind(broker);
+  broker.ensureRuntime = (sessionId) => {
+    const runtime = originalEnsure(sessionId);
+    runtimes.add(runtime);
+    return runtime;
+  };
 
   const adapter = new RelayLlmAdapter({
     broker,
@@ -123,6 +132,16 @@ function applyRelayHost(ctx, config) {
       };
     }, 'codex-native-relay.host');
   });
+
+  return {
+    broker,
+    shareAuxToWorkers() {
+      if (typeof shareAux !== 'function') return;
+      for (const runtime of runtimes) {
+        try { shareAux(runtime.controller); } catch {}
+      }
+    },
+  };
 }
 
 module.exports = {

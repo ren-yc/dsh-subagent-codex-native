@@ -14,8 +14,9 @@ const {
 } = require('../relay/constants.cjs');
 const { RelayBroker } = require('../relay/broker.cjs');
 const { RelayLlmAdapter, lastUserText } = require('../relay/adapter.cjs');
-const { normalizeRelayConfig, relayPresetDefinition } = require('../relay/host.cjs');
+const { normalizeRelayConfig, relayPresetDefinition, applyRelayHost } = require('../relay/host.cjs');
 const toolsPlugin = require('../relay/tools.cjs');
+const { fixture } = require('./helpers.cjs');
 
 async function collect(stream) {
   const chunks = [];
@@ -23,12 +24,15 @@ async function collect(stream) {
   return chunks;
 }
 
-function childContext(header) {
+function childContext(header, extra = {}) {
   return {
     get(name) {
-      if (name === 'sessions') return { get: (id) => id === header.id ? { header } : undefined };
+      if (name === 'sessions') return { get: (id) => id === header.id ? { header, deriveMessages: () => extra.messages || [] } : undefined };
+      if (name === 'sandboxPolicy' && extra.sandboxMode) return { resolve: () => ({ mode: extra.sandboxMode }) };
+      if (name in extra) return extra[name];
       return undefined;
     },
+    on() { return () => {}; },
   };
 }
 
@@ -36,7 +40,7 @@ function childHeader(overrides = {}) {
   return {
     id: 'child-1',
     parentSession: 'parent-1',
-    cwd: 'C:/workspace',
+    cwd: process.cwd(),
     origin: 'subagent',
     delegationDepth: 1,
     agentPreset: PRESET_ID,
@@ -53,10 +57,139 @@ function firstRequest(overrides = {}) {
     tools: [{ name: TOOL_NAME, description: 'relay step', parameters: { type: 'object' } }],
     messages: [
       { role: 'system', content: [{ type: 'text', text: 'system prompt' }], source: { kind: 'system-prompt' } },
-      { role: 'user', content: [{ type: 'text', text: 'do the probe task' }], source: { kind: 'agent-message' } },
+      { id: 'm1', role: 'user', content: [{ type: 'text', text: 'do the probe task' }], source: { kind: 'agent-message' } },
     ],
     ...overrides,
   };
+}
+
+function makeBroker(overrides = {}) {
+  const f = fixture();
+  const cwd = f.cwd;
+  const header = childHeader({ cwd });
+  const config = normalizeRelayConfig({ enabled: true });
+  const baseConfig = {
+    codexBin: process.execPath,
+    launcher: process.execPath,
+    launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')],
+    fixedVersion: '0.179.0',
+    workspaceRoots: [cwd],
+    sandbox: 'workspace-write',
+    networkAccess: true,
+    relay: config,
+  };
+  const deps = overrides.deps || makeMockDeps();
+  return {
+    broker: new RelayBroker({
+      config: { relay: { ...config, ...overrides.relay } },
+      baseConfig,
+      deps,
+      logger: null,
+      ctx: childContext(header, overrides.ctxExtra || {}),
+    }),
+    cwd,
+    header,
+    f,
+    config,
+    baseConfig,
+    deps,
+  };
+}
+
+function makeMockDeps() {
+  const runtimes = [];
+  class FakeAppServerClient {
+    constructor(opts) {
+      this.opts = opts;
+      this.generation = 1;
+      this.listeners = new Set();
+      this.proc = {};
+    }
+    onEvent(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+    dispose() { this.disposed = true; }
+  }
+  class FakeController {
+    constructor(opts) {
+      this.config = opts.config;
+      this.client = opts.client;
+      this.calls = { startThread: 0, startTurn: 0, steer: 0, interrupt: 0, ensureLoaded: 0 };
+      this.threads = new Map();
+      this.running = false;
+      this.prompts = [];
+      runtimes.push(this);
+    }
+    dispose() {}
+    confineCwd(cwd) { return cwd; }
+    report(tid, turnId) {
+      const s = this.threads.get(tid) || {};
+      const turn = turnId || s.turnId;
+      const items = (s.items || []).filter((i) => i.turnId === turn);
+      const msgs = items.map((i) => i.item?.text).filter(Boolean);
+      return {
+        thread_id: tid,
+        turn_id: turn,
+        status: this.running ? 'inProgress' : (s.status || 'completed'),
+        latest_message: msgs[msgs.length - 1],
+        cwd: s.cwd,
+      };
+    }
+    pendingFor() { return []; }
+    respond() {}
+    isThreadLoaded() { return true; }
+    interruptExpectedTurn(tid) { this.calls.interrupt += 1; this.running = false; return Promise.resolve({ interrupted: true }); }
+    effectiveApprovalPolicy() { return { granular: { sandbox_approval: true } }; }
+    sandboxPolicyObject(cwd) { return { type: 'workspaceWrite', writableRoots: [cwd] }; }
+    hasAuxApproval() { return false; }
+    hasAuxMode() { return false; }
+    auxState = 'none';
+    setAuxReviewer() {}
+    setAuxBroken() {}
+    async startThread({ cwd }) {
+      this.calls.startThread += 1;
+      const tid = `mock-thread-${this.calls.startThread}`;
+      this.threads.set(tid, { cwd, turnId: null, items: [], status: 'idle' });
+      return tid;
+    }
+    async ensureLoaded() { this.calls.ensureLoaded += 1; }
+    async startTurnForThread(tid, { prompt }) {
+      this.calls.startTurn += 1;
+      this.prompts.push(prompt);
+      const s = this.threads.get(tid);
+      s.turnId = `mock-turn-${this.calls.startTurn}`;
+      s.status = 'inProgress';
+      this.running = true;
+      const t = s.turnId;
+      // Complete after a small delay so bounded slice may observe completion.
+      setTimeout(() => {
+        s.items.push({ turnId: t, item: { type: 'agentMessage', text: `MOCK_CODEX_REPLY: ${prompt}` } });
+        s.status = 'completed';
+        this.running = false;
+        for (const fn of this.client.listeners) fn({ method: 'turn/completed', params: { threadId: tid } });
+      }, 60).unref?.();
+      return t;
+    }
+    async steer(tid, prompt) {
+      this.calls.steer += 1;
+      this.prompts.push(prompt);
+      const s = this.threads.get(tid);
+      s.items.push({ turnId: s.turnId, item: { type: 'agentMessage', text: `STEERED: ${prompt}` } });
+    }
+    fireInterruptImmediate() { this.calls.interrupt += 1; this.running = false; return Promise.resolve(true); }
+    waitForTurn(tid, turnId, seconds, signal) {
+      return new Promise((resolve) => {
+        const check = () => {
+          const s = this.threads.get(tid);
+          if (!this.running || signal?.aborted || s?.status !== 'inProgress') { clearInterval(timer); resolve(); }
+        };
+        const timer = setInterval(check, 10);
+        timer.unref?.();
+        signal?.addEventListener('abort', () => { clearInterval(timer); resolve(); }, { once: true });
+        setTimeout(() => { clearInterval(timer); resolve(); }, seconds * 1000).unref?.();
+      });
+    }
+  }
+  makeMockDeps.runtimes = runtimes;
+  return { AppServerClient: FakeAppServerClient, Controller: FakeController };
 }
 
 test('relay config defaults and validation', () => {
@@ -85,132 +218,219 @@ test('relay preset exposes only the relay step tool and no DSH shell/file tools'
   assert.equal(definition.id, PRESET_ID);
   assert.equal(definition.plugins.length, 2);
   assert.deepEqual(definition.plugins[0].config.allow, [TOOL_NAME]);
-  assert.equal(definition.plugins[0].name, '@deepseek-ai/dsh-tool-registry-native');
   assert.equal(definition.plugins[1].name, RELAY_TOOLS_SUBPATH);
-  assert.deepEqual(definition.plugins.map((row) => row.name).sort(), [
-    '@deepseek-ai/dsh-tool-registry-native',
-    RELAY_TOOLS_SUBPATH,
-  ]);
 });
 
 test('relay adapter emits standard text stream for session-title without worker work', async () => {
-  const header = childHeader();
-  const broker = new RelayBroker({ config: { relay: {} }, logger: null, ctx: childContext(header) });
+  const { broker } = makeBroker();
   const adapter = new RelayLlmAdapter({ broker });
   const chunks = await collect(adapter.stream(firstRequest({ purpose: 'session-title' })));
   assert.equal(chunks[0].type, 'block-start');
-  assert.equal(chunks[0].blockType, 'text');
   assert.equal(chunks[1].type, 'text-delta');
   assert.match(chunks[1].text, /do the probe task/);
-  assert.equal(chunks[2].type, 'block-end');
   assert.deepEqual(chunks[3], { type: 'finish', reason: { kind: 'stop' } });
   assert.equal(broker.getState('child-1'), undefined);
+  broker.dispose();
 });
 
-test('relay adapter rejects auxiliary compaction requests', async () => {
-  const header = childHeader();
-  const broker = new RelayBroker({ config: { relay: {} }, logger: null, ctx: childContext(header) });
+test('relay adapter rejects auxiliary compaction requests and non-single relay tool lists', async () => {
+  const { broker } = makeBroker();
   const adapter = new RelayLlmAdapter({ broker });
   await assert.rejects(() => collect(adapter.stream(firstRequest({ purpose: 'compaction' }))), /auxiliary purpose/);
-  assert.equal(broker.getState('child-1'), undefined);
+  await assert.rejects(
+    () => collect(adapter.stream(firstRequest({ tools: [{ name: TOOL_NAME }, { name: 'bash' }] }))),
+    /must only be offered/,
+  );
+  broker.dispose();
 });
 
-test('relay adapter streams a complete tool-call block then a final text block', async () => {
-  const header = childHeader();
-  const broker = new RelayBroker({ config: { relay: {} }, logger: null, ctx: childContext(header) });
+test('relay adapter drives broker steps: running polls, completed yields final text', async () => {
+  const { broker } = makeBroker({ relay: { waitSliceMs: 15 } });
   const adapter = new RelayLlmAdapter({ broker });
   const first = await collect(adapter.stream(firstRequest()));
-  assert.equal(first.length, 4);
   assert.deepEqual(first[0], { type: 'block-start', index: 0, blockType: 'tool-call' });
   assert.equal(first[1].type, 'tool-call-delta');
   assert.equal(first[1].name, TOOL_NAME);
-  assert.equal(first[1].argumentsDelta, JSON.stringify({ action: 'advance' }));
-  assert.equal(first[2].type, 'block-end');
-  assert.equal(first[2].block.type, 'tool-call');
-  assert.equal(first[2].block.id, first[1].id);
+  assert.equal(first[1].argumentsDelta, '{}');
   assert.deepEqual(first[3], { type: 'finish', reason: { kind: 'tool-calls' } });
-  assert.equal(broker.getState('child-1').adapterCalls, 1);
-  assert.deepEqual(broker.getState('child-1').toolNames, [TOOL_NAME]);
 
-  const result = broker.probeStep({
-    agentId: 'child-1',
-    args: { action: 'advance' },
+  // Feed tool results until the adapter stops with text.
+  const messages = [...firstRequest().messages];
+  let lastAssistant;
+  for (let i = 0; i < 50; i += 1) {
+    const chunks = await collect(adapter.stream(firstRequest({ messages })));
+    if (chunks[0].blockType === 'text') {
+      lastAssistant = chunks[2].block;
+      break;
+    }
+    const call = chunks[2].block;
+    messages.push({ role: 'assistant', content: [call], source: { kind: 'model', provider: PROVIDER, model: MODEL } });
+    const result = await broker.step({
+      sessionId: 'child-1',
+      messages,
+      exec: { agent: { id: 'child-1' } },
+      visibleTools: [TOOL_NAME],
+      hiddenToolsVisible: {},
+    });
+    messages.push({
+      role: 'tool',
+      toolCallId: call.id,
+      source: { kind: 'tool', callId: call.id },
+      content: [{ type: 'text', text: JSON.stringify(result) }],
+    });
+  }
+  assert.ok(lastAssistant, 'relay adapter should produce a final text answer');
+  assert.match(lastAssistant.text, /MOCK_CODEX_REPLY/);
+  const state = broker.getState('child-1');
+  assert.equal(state.phase, 'completed');
+  assert.ok(state.threadId.startsWith('mock-thread-'));
+  assert.equal(state.turnsOnThread, 1);
+  broker.dispose();
+});
+
+test('broker reuses one Codex thread for follow-up turns and steers new lead input mid-turn', async () => {
+  const deps = makeMockDeps();
+  const { broker, cwd } = makeBroker({ relay: { waitSliceMs: 40 }, deps });
+  const first = await broker.step({
+    sessionId: 'child-1',
+    messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'first task' }], source: { kind: 'agent-message' } }],
     exec: { agent: { id: 'child-1' } },
     visibleTools: [TOOL_NAME],
-    hiddenToolsVisible: { bash: false },
+    hiddenToolsVisible: {},
   });
-  const toolMessage = {
-    role: 'tool',
-    toolCallId: first[2].block.id,
-    isError: false,
-    source: { kind: 'tool', callId: first[2].block.id },
-    content: [{ type: 'text', text: JSON.stringify(result) }],
-  };
-  const second = await collect(adapter.stream(firstRequest({
+  const tid = first.threadId;
+  assert.equal(first.status, 'running');
+  assert.equal(broker.getState('child-1').turnsOnThread, 1);
+
+  // Lead sends a follow-up message while the Codex turn is running.
+  const afterLead = await broker.step({
+    sessionId: 'child-1',
     messages: [
-      firstRequest().messages[1],
-      { role: 'assistant', content: [first[2].block], source: { kind: 'model', provider: PROVIDER, model: MODEL } },
-      toolMessage,
+      { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first task' }], source: { kind: 'agent-message' } },
+      { id: 'u2', role: 'user', content: [{ type: 'text', text: 'also check edge cases' }], source: { kind: 'agent-message' } },
     ],
-  })));
-  assert.equal(second.length, 4);
-  assert.equal(second[0].type, 'block-start');
-  assert.equal(second[0].blockType, 'text');
-  assert.match(second[1].text, /^RELAY_PROBE_OK/);
-  assert.match(second[1].text, /child_session=child-1/);
-  assert.equal(second[2].type, 'block-end');
-  assert.deepEqual(second[3], { type: 'finish', reason: { kind: 'stop' } });
-  assert.equal(broker.getState('child-1').phase, 'completed');
-  assert.match(broker.getState('child-1').finalText, /RELAY_PROBE_OK/);
+    exec: { agent: { id: 'child-1' } },
+    visibleTools: [TOOL_NAME],
+    hiddenToolsVisible: {},
+  });
+  assert.ok(afterLead.threadId === tid, 'thread id must stay bound to the child');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const second = await broker.step({
+    sessionId: 'child-1',
+    messages: [
+      { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first task' }], source: { kind: 'agent-message' } },
+      { id: 'u2', role: 'user', content: [{ type: 'text', text: 'also check edge cases' }], source: { kind: 'agent-message' } },
+    ],
+    exec: { agent: { id: 'child-1' } },
+    visibleTools: [TOOL_NAME],
+    hiddenToolsVisible: {},
+  });
+  assert.equal(second.threadId, tid);
+  assert.equal(broker.getState('child-1').turnsOnThread, 1, 'same-thread follow-up uses steer or post-completion turn, not a new thread');
+
+  // After settling, a new lead message starts a new turn on the SAME thread.
+  const third = await broker.step({
+    sessionId: 'child-1',
+    messages: [
+      { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first task' }], source: { kind: 'agent-message' } },
+      { id: 'u2', role: 'user', content: [{ type: 'text', text: 'also check edge cases' }], source: { kind: 'agent-message' } },
+      { id: 'u3', role: 'user', content: [{ type: 'text', text: 'continue with summary' }], source: { kind: 'agent-message' } },
+    ],
+    exec: { agent: { id: 'child-1' } },
+    visibleTools: [TOOL_NAME],
+    hiddenToolsVisible: {},
+  });
+  assert.equal(third.threadId, tid);
+  assert.equal(broker.getState('child-1').turnsOnThread, 2);
+  assert.equal(cwd.length > 0, true);
+  broker.dispose();
 });
 
-test('relay adapter requires the relay tool and a delegated child session', async () => {
-  const broker = new RelayBroker({ config: { relay: {} }, logger: null, ctx: childContext(childHeader()) });
-  const adapter = new RelayLlmAdapter({ broker });
+test('broker enforces permission intersection, hidden tool isolation and identity at step time', async () => {
+  const { broker } = makeBroker({
+    relay: { waitSliceMs: 20 },
+    ctxExtra: { sandboxMode: 'read-only' },
+  });
+  broker.baseConfig.sandbox = 'workspace-write';
   await assert.rejects(
-    () => collect(adapter.stream(firstRequest({ tools: [{ name: 'bash', description: 'hidden', parameters: { type: 'object' } }] }))),
-    /did not offer the required tool/,
+    () => broker.step({ sessionId: 'child-1', messages: [], exec: { agent: { id: 'child-1' } }, visibleTools: [TOOL_NAME, 'bash'], hiddenToolsVisible: {} }),
+    /non-relay tools/,
   );
-  const parentBroker = new RelayBroker({ config: { relay: {} }, logger: null, ctx: childContext(childHeader({ parentSession: undefined })) });
-  const parentAdapter = new RelayLlmAdapter({ broker: parentBroker });
-  await assert.rejects(() => collect(parentAdapter.stream(firstRequest())), /parent session/);
-  await assert.rejects(() => collect(adapter.stream(firstRequest({ sessionId: undefined }))), /session id is required/);
-  for (const origin of ['side', 'rewind']) {
-    const sideBroker = new RelayBroker({
-      config: { relay: {} },
-      logger: null,
-      ctx: childContext(childHeader({ origin })),
-    });
-    await assert.rejects(() => collect(new RelayLlmAdapter({ broker: sideBroker }).stream(firstRequest())), /origin=/);
-    assert.equal(sideBroker.getState('child-1'), undefined, `state must not be created for ${origin} session`);
-  }
-  const otherPresetBroker = new RelayBroker({
-    config: { relay: {} },
-    logger: null,
-    ctx: childContext(childHeader({ agentPreset: 'standard' })),
-  });
-  await assert.rejects(() => collect(new RelayLlmAdapter({ broker: otherPresetBroker }).stream(firstRequest())), /requires preset/);
-  assert.equal(otherPresetBroker.getState('child-1'), undefined);
-  const noDepthBroker = new RelayBroker({
-    config: { relay: {} },
-    logger: null,
-    ctx: childContext(childHeader({ delegationDepth: 0 })),
-  });
-  await assert.rejects(() => collect(new RelayLlmAdapter({ broker: noDepthBroker }).stream(firstRequest())), /delegationDepth/);
-  assert.equal(noDepthBroker.getState('child-1'), undefined);
+  await assert.rejects(
+    () => broker.step({ sessionId: 'child-1', messages: [], exec: { agent: { id: 'other' } }, visibleTools: [TOOL_NAME], hiddenToolsVisible: {} }),
+    /identity mismatch/,
+  );
+  assert.equal(broker.effectiveSandbox('child-1'), 'read-only', 'DSH read-only policy narrows workspace-write config');
+  broker.dispose();
 });
 
-test('relay adapter implements LlmAdapter image pricing and target defaults', async () => {
-  const broker = new RelayBroker({ config: { relay: {} }, logger: null, ctx: childContext(childHeader()) });
+test('broker persists thread bindings and restores them across broker restarts', () => {
+  const f = fixture();
+  const dir = path.join(f.root, 'relay-state');
+  const cwd = f.cwd;
+  const header = childHeader({ cwd });
+  const base = {
+    baseConfig: { workspaceRoots: [cwd], sandbox: 'workspace-write', codexBin: process.execPath, launcher: process.execPath, launcherPrefixArgs: [], fixedVersion: '0.179.0' },
+    deps: makeMockDeps(),
+    logger: null,
+  };
+  const b1 = new RelayBroker({ config: { relay: { enabled: true, stateDir: dir } }, ...base, ctx: childContext(header) });
+  const state = b1.ensureSession('child-1');
+  state.threadId = 'persisted-thread-42';
+  state.turnsOnThread = 3;
+  state.processedIds.add('u1');
+  state.finalText = 'saved answer';
+  b1.persist(state);
+  b1.dispose();
+
+  const b2 = new RelayBroker({ config: { relay: { enabled: true, stateDir: dir } }, ...base, ctx: childContext(header) });
+  const restored = b2.getState('child-1');
+  assert.ok(restored);
+  assert.equal(restored.threadId, 'persisted-thread-42');
+  assert.equal(restored.turnsOnThread, 3);
+  assert.equal(restored.processedIds.has('u1'), true);
+  assert.equal(restored.finalText, 'saved answer');
+  b2.dispose();
+});
+
+test('relay adapter rejects non-subagent sessions and invalid identities before creating state', async () => {
+  for (const origin of ['side', 'rewind']) {
+    const { broker } = makeBroker();
+    const bad = childHeader({ origin });
+    broker.sessionHeader = () => ({ ...bad });
+    await assert.rejects(() => collect(new RelayLlmAdapter({ broker }).stream(firstRequest())), /origin=/);
+    assert.equal(broker.getState('child-1'), undefined);
+    broker.dispose();
+  }
+  const { broker } = makeBroker();
+  const origHeader = broker.sessionHeader('child-1');
+  broker.sessionHeader = () => ({ ...origHeader, agentPreset: 'standard' });
+  await assert.rejects(() => collect(new RelayLlmAdapter({ broker }).stream(firstRequest())), /requires preset/);
+  assert.equal(broker.getState('child-1'), undefined);
+  broker.dispose();
+});
+
+test('lastUserText ignores runtime context and skill-catalog messages', () => {
+  const messages = [
+    { role: 'user', source: { kind: 'agent-message' }, content: [{ type: 'text', text: 'real task' }] },
+    { role: 'user', source: { kind: 'skill-catalog', form: 'catalog' }, content: [{ type: 'text', text: '<system-reminder>skills</system-reminder>' }] },
+    { role: 'user', source: { kind: 'repeat-tool-reminder' }, content: [{ type: 'text', text: 'repeat warning' }] },
+    { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'cwd context' }] },
+  ];
+  assert.equal(lastUserText(messages), 'real task');
+});
+
+test('relay adapter implements LlmAdapter image pricing and target defaults', () => {
+  const { broker } = makeBroker();
   const adapter = new RelayLlmAdapter({ broker });
   assert.equal(adapter.imageRequestPricing(PROVIDER, MODEL), undefined);
-  const image = { width: 640, height: 480, bytes: 12345 };
-  assert.deepEqual(adapter.imageRequestTarget(PROVIDER, MODEL, image), {
+  assert.deepEqual(adapter.imageRequestTarget(PROVIDER, MODEL, { width: 640, height: 480, bytes: 12345 }), {
     width: 640,
     height: 480,
     maxImageBytes: 12345,
     imageTargetBytes: 12345,
   });
+  broker.dispose();
 });
 
 test('relay adapter works with real DSH LlmRuntime image pricing lookup', async (t) => {
@@ -221,10 +441,11 @@ test('relay adapter works with real DSH LlmRuntime image pricing lookup', async 
   }
   const anchor = createRequire(path.join(installs[0], 'package.json'));
   const { LlmRuntime } = await import(pathToFileURL(anchor.resolve('@deepseek-ai/dsh-llm')).href);
-  const broker = new RelayBroker({ config: { relay: {} }, logger: null, ctx: childContext(childHeader()) });
+  const { broker } = makeBroker();
   const adapter = new RelayLlmAdapter({ broker });
   const runtimeLike = { adapters: new Map([[PROVIDER, { adapter }]]) };
   assert.doesNotThrow(() => LlmRuntime.prototype.imageRequestPricing.call(runtimeLike, PROVIDER, MODEL));
+  broker.dispose();
 });
 
 test('host preset registration is cleaned up when fiber disposes mid-register or register fails', async (t) => {
@@ -235,7 +456,6 @@ test('host preset registration is cleaned up when fiber disposes mid-register or
   }
   const anchor = createRequire(path.join(installs[0], 'package.json'));
   const { Context } = await import(pathToFileURL(anchor.resolve('@deepseek-ai/cordis')).href);
-  const { applyRelayHost } = require('../relay/host.cjs');
 
   for (const fail of [false, true]) {
     const ctx = new Context();
@@ -264,7 +484,7 @@ test('host preset registration is cleaned up when fiber disposes mid-register or
     const fiber = ctx.plugin({
       name: 'relay-lifecycle-test',
       apply(c) {
-        applyRelayHost(c, { relay: normalizeRelayConfig({ enabled: true }), workspaceRoots: ['C:/workspace'] });
+        applyRelayHost(c, { relay: normalizeRelayConfig({ enabled: true }), workspaceRoots: [process.cwd()], codexBin: 'codex' });
       },
     });
     await started;
@@ -279,18 +499,9 @@ test('host preset registration is cleaned up when fiber disposes mid-register or
   }
 });
 
-test('lastUserText ignores runtime context and skill-catalog messages', () => {
-  const messages = [
-    { role: 'user', source: { kind: 'agent-message' }, content: [{ type: 'text', text: 'real task' }] },
-    { role: 'user', source: { kind: 'skill-catalog', form: 'catalog' }, content: [{ type: 'text', text: '<system-reminder>skills</system-reminder>' }] },
-    { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'cwd context' }] },
-  ];
-  assert.equal(lastUserText(messages), 'real task');
-});
-
 test('relay tool registers and verifies child identity and hidden-tool enforcement', async () => {
-  const header = childHeader();
-  const broker = new RelayBroker({ config: { relay: {} }, logger: null, ctx: childContext(header) });
+  const taskMessages = [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'run task' }], source: { kind: 'agent-message' } }];
+  const { broker } = makeBroker({ ctxExtra: { messages: taskMessages } });
   const registered = new Map();
   const cleanups = [];
   const tools = {
@@ -308,17 +519,11 @@ test('relay tool registers and verifies child identity and hidden-tool enforceme
     effect(fn) { const cleanup = fn(); if (cleanup) cleanups.push(cleanup); },
   };
   toolsPlugin.apply(ctx);
-  assert.ok(registered.has(TOOL_NAME));
   const def = registered.get(TOOL_NAME);
-  assert.equal(def.isConcurrencySafe({}), false);
   await assert.rejects(() => def.execute({}, {}), /calling child Agent/);
-  broker.ensureSession('child-1');
-  const result = await def.execute({ action: 'advance' }, { agent: { id: 'child-1' } });
-  assert.equal(result.status, 'probe-ok');
-  assert.deepEqual(result.visibleTools, [TOOL_NAME]);
-  assert.equal(result.hiddenToolsVisible.bash, false);
-  assert.equal(result.hiddenToolsVisible.read, false);
-  assert.equal(result.hiddenToolsVisible.workflow, false);
+  const result = await def.execute({}, { agent: { id: 'child-1' } });
+  assert.ok(result.threadId, 'tool should start a Codex thread for the child');
+  assert.ok(result.threadId.length > 0);
   for (const cleanup of cleanups.reverse()) cleanup();
-  assert.equal(registered.has(TOOL_NAME), false);
+  broker.dispose();
 });

@@ -48,11 +48,11 @@ After installing, configure the plugin row explicitly, since a config override r
 | `networkAccess` | `true` | Passed explicitly in each `turn/start` sandbox policy |
 | `approvalTimeoutMs` | `20000` | Timeout in milliseconds for one auxiliary approval |
 | `toolPrefix` | `codex_` | Prefix for the six tool names |
-| `relay.enabled` | `false` | Enable the experimental local relay route (`codex-native-relay` adapter and `codex-native-relay` preset); currently runs a bounded relay probe and does not yet run Codex worker turns through the relay |
-| `relay.waitSliceMs` | `2000` | Relay polling slice in milliseconds reserved for worker turns |
-| `relay.stateDir` | unset | Optional absolute directory for relay state snapshots |
+| `relay.enabled` | `false` | Enable the experimental local relay route (`codex-native-relay` adapter and `codex-native-relay` preset); disabled by default |
+| `relay.waitSliceMs` | `2000` | Bounded wait slice in milliseconds before the relay tool returns control to the child loop for message admission |
+| `relay.stateDir` | unset | Optional absolute directory for relay state snapshots and thread binding recovery |
 
-When `relay.enabled` is `true`, the host registers the `codex-native-relay` `LlmAdapter` (`codex-relay-v1` model) and the `codex-native-relay` agent preset. The preset exposes only `codex_relay_step` and binds only delegated subagent sessions (`origin: subagent`, depth >= 1, matching preset). The relay is disabled by default and is still in prototype stage; the six `codex_native_*` tools above remain the supported interface.
+When `relay.enabled` is `true`, the host registers the `codex-native-relay` `LlmAdapter` (`codex-relay-v1` model), the `codex-native-relay` agent preset, and a host broker that owns a dedicated Codex app-server per child thread. The preset exposes only `codex_relay_step` and binds only delegated subagent sessions (`origin: subagent`, depth >= 1, matching preset). `subagent_codex` itself is not declared by the default bundle patch while the relay is in prototype; mount a `tool-subagent` row with `provider: spawn`, `agentPreset: codex-native-relay` and `agentOptions: { provider: codex-native-relay, model: codex-relay-v1 }` in an isolated test profile to exercise it. The six `codex_native_*` tools above remain the supported interface.
 
 ## Tools
 

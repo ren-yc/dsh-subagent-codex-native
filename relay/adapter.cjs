@@ -2,42 +2,12 @@
 
 const { MODEL, PRESET_ID, PROVIDER, TOOL_NAME } = require('./constants.cjs');
 const { assertDelegatedChild } = require('./identity.cjs');
-
-function contentText(content) {
-  if (!Array.isArray(content)) return '';
-  const parts = [];
-  for (const block of content) {
-    if (block && block.type === 'text' && typeof block.text === 'string') parts.push(block.text);
-  }
-  return parts.join('\n');
-}
-
-function lastUserText(messages) {
-  if (!Array.isArray(messages)) return '';
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i];
-    if (message?.role === 'user') {
-      const kind = message.source?.kind;
-      if (kind !== undefined && kind !== 'user' && kind !== 'agent-message' && kind !== 'subagent-settled') continue;
-      const text = contentText(message.content).trim();
-      if (text) return text;
-    }
-  }
-  return '';
-}
-
-function findLastRelayCall(messages) {
-  if (!Array.isArray(messages)) return undefined;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i];
-    if (message?.role !== 'assistant' || !Array.isArray(message.content)) continue;
-    for (let j = message.content.length - 1; j >= 0; j -= 1) {
-      const block = message.content[j];
-      if (block?.type === 'tool-call' && block.name === TOOL_NAME) return block;
-    }
-  }
-  return undefined;
-}
+const {
+  contentText,
+  selectAgentInputs,
+  latestRelayToolResult,
+  parseRelayToolResult,
+} = require('./input.cjs');
 
 function abortError(signal) {
   const reason = signal?.reason;
@@ -47,6 +17,20 @@ function abortError(signal) {
   return err;
 }
 
+function lastUserText(messages) {
+  if (!Array.isArray(messages)) return '';
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message?.role === 'user') {
+      const kind = message.source?.kind;
+      if (kind !== undefined && kind !== 'user' && kind !== 'agent-message') continue;
+      const text = contentText(message.content).trim();
+      if (text) return text;
+    }
+  }
+  return '';
+}
+
 function titleFromRequest(options) {
   const text = lastUserText(options.messages)
     .replace(/\s+/g, ' ')
@@ -54,6 +38,23 @@ function titleFromRequest(options) {
     .trim();
   if (!text) return 'Codex relay task';
   return Array.from(text).slice(0, 40).join('');
+}
+
+function formatToolResultForAdapter(value) {
+  return JSON.stringify(value || {});
+}
+
+function buildFinalText(result) {
+  if (result && typeof result.text === 'string' && result.text.length) {
+    return result.text;
+  }
+  if (result?.status === 'failed') {
+    return `Codex relay failed: ${result.error || result.text || 'unknown error'}`;
+  }
+  if (result?.status === 'aborted') {
+    return result.text || 'Codex turn was interrupted.';
+  }
+  return 'Codex relay finished with no output text.';
 }
 
 class RelayLlmAdapter {
@@ -120,73 +121,16 @@ class RelayLlmAdapter {
     };
   }
 
-  async *stream(options) {
-    const signal = options?.signal;
-    if (signal?.aborted) throw abortError(signal);
+  *yieldText(text) {
+    yield { type: 'block-start', index: 0, blockType: 'text' };
+    yield { type: 'text-delta', index: 0, text };
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  }
 
-    if (options?.purpose === 'session-title') {
-      const title = titleFromRequest(options);
-      yield { type: 'block-start', index: 0, blockType: 'text' };
-      yield { type: 'text-delta', index: 0, text: title };
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: title } };
-      yield { type: 'finish', reason: { kind: 'stop' } };
-      return;
-    }
-    if (options?.purpose !== undefined) {
-      throw new Error(`codex-native-relay: auxiliary purpose "${String(options.purpose)}" is not supported`);
-    }
-
-    const sessionId = options?.sessionId === undefined ? undefined : String(options.sessionId);
-    if (!sessionId) throw new Error('codex-native-relay: a child session id is required');
-    if (options?.provider !== this.provider) throw new Error(`codex-native-relay: unexpected provider route "${String(options?.provider)}"`);
-
-    const messages = Array.isArray(options.messages) ? options.messages : [];
-    const toolNames = Array.isArray(options.tools) ? options.tools.map((tool) => tool?.name).filter(Boolean) : [];
-    const header = this.broker.sessionHeader(sessionId);
-    assertDelegatedChild({ sessionId, header, expectedPreset: this.preset });
-
-    if (!toolNames.includes(TOOL_NAME)) {
-      throw new Error(`codex-native-relay: the relay preset did not offer the required tool "${TOOL_NAME}"`);
-    }
-    this.broker.noteAdapterCall(sessionId, {
-      toolNames,
-      messageCount: messages.length,
-      lastRole: messages[messages.length - 1]?.role,
-      header,
-    });
-
-    const lastMessage = messages[messages.length - 1];
-    const lastCall = findLastRelayCall(messages);
-    const toolResult = lastMessage?.role === 'tool'
-      && lastMessage.source?.kind === 'tool'
-      && lastCall !== undefined
-      && lastMessage.source.callId === lastCall.id
-      ? lastMessage
-      : undefined;
-
-    if (toolResult !== undefined) {
-      if (toolResult.isError) {
-        throw new Error(`codex_relay_step failed: ${contentText(toolResult.content) || 'unknown tool error'}`);
-      }
-      const resultText = contentText(toolResult.content);
-      const task = lastUserText(messages);
-      const finalText = [
-        'RELAY_PROBE_OK',
-        `child_session=${sessionId}`,
-        `task=${task.replace(/\s+/g, ' ').slice(0, 160)}`,
-        `tool_result=${resultText.replace(/\s+/g, ' ').slice(0, 400)}`,
-      ].join('\n');
-      this.broker.recordFinal(sessionId, finalText);
-      yield { type: 'block-start', index: 0, blockType: 'text' };
-      yield { type: 'text-delta', index: 0, text: finalText };
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: finalText } };
-      yield { type: 'finish', reason: { kind: 'stop' } };
-      return;
-    }
-
+  *yieldRelayCall(sessionId) {
     const call = this.broker.nextToolCall(sessionId);
-    const args = { action: 'advance' };
-    const argumentText = JSON.stringify(args);
+    const argumentText = '{}';
     yield { type: 'block-start', index: 0, blockType: 'tool-call' };
     yield {
       type: 'tool-call-delta',
@@ -202,6 +146,70 @@ class RelayLlmAdapter {
     };
     yield { type: 'finish', reason: { kind: 'tool-calls' } };
   }
+
+  async *stream(options) {
+    const signal = options?.signal;
+    if (signal?.aborted) throw abortError(signal);
+
+    if (options?.purpose === 'session-title') {
+      yield* this.yieldText(titleFromRequest(options));
+      return;
+    }
+    if (options?.purpose !== undefined) {
+      throw new Error(`codex-native-relay: auxiliary purpose "${String(options.purpose)}" is not supported`);
+    }
+
+    const sessionId = options?.sessionId === undefined ? undefined : String(options.sessionId);
+    if (!sessionId) throw new Error('codex-native-relay: a child session id is required');
+    if (options?.provider !== this.provider) throw new Error(`codex-native-relay: unexpected provider route "${String(options?.provider)}"`);
+
+    const messages = Array.isArray(options.messages) ? options.messages : [];
+    const toolNames = Array.isArray(options.tools) ? options.tools.map((tool) => tool?.name).filter(Boolean) : [];
+    const header = this.broker.sessionHeader(sessionId);
+    assertDelegatedChild({ sessionId, header, expectedPreset: this.preset });
+
+    if (!toolNames.includes(TOOL_NAME) || toolNames.length !== 1) {
+      throw new Error(`codex-native-relay: relay child must only be offered "${TOOL_NAME}" (offered: ${toolNames.join(', ') || 'none'})`);
+    }
+    this.broker.noteAdapterCall(sessionId, {
+      toolNames,
+      messageCount: messages.length,
+      lastRole: messages[messages.length - 1]?.role,
+      header,
+    });
+
+    const latestResult = latestRelayToolResult(messages);
+    if (latestResult) {
+      if (latestResult.message.isError) {
+        throw new Error(`codex_relay_step failed: ${contentText(latestResult.message.content) || 'unknown tool error'}`);
+      }
+      const parsed = parseRelayToolResult(latestResult.message);
+      const status = parsed.status;
+      if (status === 'running' || status === 'waitingForInput') {
+        // Always poll again inside the same child turn; bounded relay slices
+        // return to the loop so newly queued lead messages are admitted first.
+        yield* this.yieldRelayCall(sessionId);
+        return;
+      }
+      if (status === 'completed' || status === 'failed' || status === 'aborted') {
+        this.broker.recordFinal(sessionId, buildFinalText(parsed));
+        yield* this.yieldText(buildFinalText(parsed));
+        return;
+      }
+      throw new Error(`codex-native-relay: unrecognized relay tool status "${String(status)}"`);
+    }
+
+    const inputs = selectAgentInputs(messages);
+    if (!inputs.length) {
+      const state = this.broker.getState(sessionId);
+      if (state?.phase === 'completed' && state.finalText) {
+        yield* this.yieldText(state.finalText);
+        return;
+      }
+      throw new Error('codex-native-relay: no user instruction found in relay child history');
+    }
+    yield* this.yieldRelayCall(sessionId);
+  }
 }
 
-module.exports = { RelayLlmAdapter, contentText, lastUserText, findLastRelayCall };
+module.exports = { RelayLlmAdapter, contentText, lastUserText, formatToolResultForAdapter };
