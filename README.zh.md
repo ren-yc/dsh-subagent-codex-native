@@ -48,11 +48,34 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 | `networkAccess` | `true` | 在每次 `turn/start` 的 sandboxPolicy 中显式传入 |
 | `approvalTimeoutMs` | `20000` | 一次辅助审批的超时时间（毫秒） |
 | `toolPrefix` | `codex_` | 六个工具的名称前缀 |
-| `relay.enabled` | `false` | 启用实验性本地 relay 路由（`codex-native-relay` adapter 与 `codex-native-relay` preset）；默认关闭 |
-| `relay.waitSliceMs` | `2000` | relay 工具把控制权交还 child loop 以接纳新消息前的有界等待毫秒数 |
-| `relay.stateDir` | 未设置 | relay 状态快照与线程绑定恢复的可选绝对目录 |
+| `directTools` | `'auto'` | 六个直接工具的暴露策略：`'auto'`（未开启 relay 时开启）、`'always'`（强制开启）或 `'never'`（强制关闭） |
+| `relay.enabled` | `false` | 启用本地 relay 路由（`codex-native-relay` adapter、`codex-native-relay` preset 与 relay 版 `subagent_codex`）；默认关闭 |
+| `relay.registerSubagentTool` | `true` | `relay.enabled` 时在内存中通过 `ctx.subagents`（`spawn` + relay preset）挂载 `subagent_codex`。不修改任何磁盘 YAML 文件；仅在本进程内存中停用会冲突的 `tool-subagent` 行，并在卸载时恢复 |
+| `relay.exposeDirectTools` | `false` | 在 `relay.enabled` 为 `true` 时仍同时暴露六个直接工具（显式 `directTools: 'always'` 或 `'never'` 优先级更高） |
+| `relay.waitSliceMs` | `8000` | relay 工具把控制权交还 child loop 以接纳新消息前的有界等待毫秒数（新消息到达会提前唤醒） |
+| `relay.maxDepth` | `1` | 传给 `spawn` provider 的 relay `subagent_codex` 委派深度上限 |
+| `relay.uncertainBudgetMs` | `90000` | 未确认的 Codex 提交持续对账的最长毫秒数；超时后明确失败该轮且绝不盲目重发 |
+| `relay.stateDir` | 未设置 | 可选绝对目录，用于存放原子写入的 relay 状态快照。Codex thread 绑定与已处理消息 id 还会以可忽略的插件记录（`plugin:dsh-subagent-codex-native/relay-state`）持久化在子代理 DSH Session 中 |
 
-当 `relay.enabled` 为 `true` 时，Host 注册 `codex-native-relay` `LlmAdapter`（模型 `codex-relay-v1`）、`codex-native-relay` Agent preset，以及为每个 child 绑定独立 Codex thread 的 Host broker（按需启动 app-server）。该 preset 只暴露 `codex_relay_step`，且只绑定委派子代理会话（`origin: subagent`、深度不小于 1、preset 匹配）。原型期间默认 bundle patch 不声明 `subagent_codex`；如需在隔离测试 profile 中试用，可挂载 `provider: spawn`、`agentPreset: codex-native-relay`、`agentOptions: { provider: codex-native-relay, model: codex-relay-v1 }` 的 `tool-subagent` row。上述六个 `codex_native_*` 工具仍是受支持的接口。
+### 原生可续跑子代理模式（`relay.enabled: true`）
+
+当 `relay.enabled` 为 `true` 时，Host 注册：
+
+- `codex-native-relay` `LlmAdapter`（模型 `codex-relay-v1`）：纯本地确定性适配器，不发任何模型 API 请求；
+- `codex-native-relay` Agent preset：只暴露 `codex_relay_step`，只接受委派子代理会话（`origin: subagent`、`delegationDepth >= 1`、具有 `parentSession` 且 preset 匹配）；
+- Host broker：每个子代理拥有独立的 Codex app-server 进程与一个绑定的 Codex thread，支持有界等待分片、同线程续跑与权限交集（插件 `sandbox` 与当前 DSH `sandboxPolicy` mode 取更严者，`danger-full-access` 自动降为 `workspace-write`）。
+
+此模式下的 `subagent_codex` 是 **DSH 本地可续跑子代理**（`spawn` provider），而非官方一次性 Codex provider：
+
+- `list_agents`、`send_message`、`interrupt_agent` 以及原生完成通知均按普通本地 DSH 子代理工作；`subagent_codex` 与 relay 子代理进入 DSH 原生 catalog、UI 与控制工具。
+- Codex turn 运行期间，lead 新消息通过 `turn/steer`（携带 `expectedTurnId` 与 `clientUserMessageId`）注入当前 turn。若 turn 恰好在 steer 到达前完成，未投递的消息会立即在同一 Codex thread 上开启新 turn 补发，不会丢失。
+- RPC 超时或应答丢失绝不盲目重发：broker 按 `clientUserMessageId`（持久化在 Codex `paginated` 历史中）对照服务端 turn/item 历史对账；无法确认前返回 `uncertain` 并持续轮询对账。
+- 取消（工具 signal abort、`interrupt_agent`、浏览器 Stop）会立即触发子代理代次栅栏并中断 Codex turn；取消后仍可在同一 Codex thread 上继续下发新任务。
+- 线程绑定与已处理消息 id 同时保存在原子 `stateDir` 快照和子代理 DSH Session 的插件记录中，恢复时交叉核对。若两处 `threadId` 冲突，或绑定的 Codex rollout 缺失/损坏，会明确报错，绝不静默新建 thread 冒充续跑；每次执行与恢复后都重新校验权限沙箱。
+- `relay.enabled: true` 时默认隐藏六个直接工具；设置 `directTools: 'always'` 或 `relay.exposeDirectTools: true` 可同时暴露。
+- 首版边界：支持文本任务与 lead→child 消息；暂不支持 Codex 反向调用 DSH 协作工具、Team/workflow 集成、structured output、多模态输入、子代理模型切换及 Codex 内部轨迹 UI 展示。
+
+当 `relay.enabled` 为 `false`（默认）时，行为与此前完全一致：本插件不挂载 `subagent_codex`，六个直接工具按下方说明工作。
 
 ## 工具
 

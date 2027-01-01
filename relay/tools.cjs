@@ -5,6 +5,29 @@ const { SERVICE_NAME, TOOL_NAME } = require('./constants.cjs');
 const name = 'codex-native-relay-tools';
 const inject = ['tools', SERVICE_NAME];
 
+function renderRelayResult(value) {
+  const v = value || {};
+  const status = String(v.status || 'unknown');
+  let line;
+  if (status === 'running') {
+    const secs = typeof v.elapsedMs === 'number' ? ` (${Math.round(v.elapsedMs / 1000)}s elapsed` : '';
+    const cmds = typeof v.commandsRun === 'number' && v.commandsRun > 0 ? `${secs ? ', ' : ' ('}${v.commandsRun} command(s) run` : '';
+    const closeParen = secs || cmds ? ')' : '';
+    line = `Codex worker is still running${secs}${cmds}${closeParen}${v.progress ? `: ${String(v.progress).slice(0, 200)}` : '.'}`;
+  } else if (status === 'waitingForInput') {
+    line = 'Codex worker is waiting for input.';
+  } else if (status === 'uncertain') {
+    line = 'Codex worker submission status is being reconciled; polling without resending.';
+  } else if (status === 'yield-turn') {
+    line = 'Yielding current turn to admit queued user message.';
+  } else {
+    const preview = typeof v.text === 'string' && v.text.length > 160 ? `${v.text.slice(0, 160)}...` : (v.text || '');
+    line = `Codex worker ${status}${preview ? `: ${preview}` : ''}`;
+  }
+  const json = JSON.stringify(v);
+  return [{ type: 'text', text: `${line}\n\n\`\`\`json\n${json}\n\`\`\`` }];
+}
+
 function apply(ctx) {
   const broker = ctx.get(SERVICE_NAME);
   if (!broker) throw new Error('codex-native-relay-tools: host relay service is unavailable');
@@ -13,18 +36,24 @@ function apply(ctx) {
 
   const definition = {
     name: TOOL_NAME,
-    description: 'Advance the local Codex native worker bound to this child session. This is the only tool available inside the Codex relay preset; the host broker owns the worker state.',
+    description: 'Advance the local Codex native worker bound to this child session. This is the only tool available inside the Codex relay preset; the host broker owns the worker state. Pass the `poll` sequence number given to you so each call is distinct.',
     parameters: {
       type: 'object',
       additionalProperties: false,
-      properties: {},
+      properties: {
+        poll: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Monotonic poll sequence number provided by the relay driver to distinguish progress checks.',
+        },
+      },
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+      render: (_args, value) => renderRelayResult(value),
     },
     isConcurrencySafe: () => false,
-    execute: async (_args, exec) => {
+    execute: async (args, exec) => {
       if (!exec || !exec.agent) {
         throw new Error('codex_relay_step requires a calling child Agent');
       }
@@ -43,4 +72,4 @@ function apply(ctx) {
   ctx.effect(() => ctx.tools.register(definition), 'codex-native-relay.tools');
 }
 
-module.exports = { name, inject, apply };
+module.exports = { name, inject, apply, renderRelayResult };

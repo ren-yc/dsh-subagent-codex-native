@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
@@ -195,22 +196,106 @@ function makeMockDeps() {
 test('relay config defaults and validation', () => {
   const disabled = normalizeRelayConfig(undefined);
   assert.equal(disabled.enabled, false);
+  assert.equal(disabled.exposeDirectTools, false);
+  assert.equal(disabled.registerSubagentTool, true);
+  assert.equal(disabled.subagentToolName, 'subagent_codex');
   assert.equal(disabled.provider, PROVIDER);
   assert.equal(disabled.model, MODEL);
   assert.equal(disabled.preset, PRESET_ID);
-  assert.equal(disabled.waitSliceMs, 2000);
+  assert.equal(disabled.waitSliceMs, 8000);
   assert.equal(disabled.stateDir, undefined);
   assert.throws(() => normalizeRelayConfig({ provider: '' }), /relay\.provider/);
   assert.throws(() => normalizeRelayConfig({ model: 1 }), /relay\.model/);
   assert.throws(() => normalizeRelayConfig({ preset: ' ' }), /relay\.preset/);
   assert.throws(() => normalizeRelayConfig({ waitSliceMs: 0 }), /waitSliceMs/);
   assert.throws(() => normalizeRelayConfig({ stateDir: 'relative/path' }), /stateDir/);
-  const enabled = normalizeRelayConfig({ enabled: true, stateDir: process.cwd(), waitSliceMs: 25 });
+  assert.throws(() => normalizeRelayConfig({ exposeDirectTools: 'yes' }), /exposeDirectTools/);
+  assert.throws(() => normalizeRelayConfig({ registerSubagentTool: 1 }), /registerSubagentTool/);
+  const enabled = normalizeRelayConfig({ enabled: true, stateDir: process.cwd(), waitSliceMs: 25, exposeDirectTools: true });
   assert.equal(enabled.enabled, true);
+  assert.equal(enabled.exposeDirectTools, true);
   assert.equal(enabled.waitSliceMs, 25);
   assert.equal(enabled.stateDir, process.cwd());
   assert.throws(() => normalizeRelayConfig('yes'), /config\.relay must be an object/);
   assert.throws(() => normalizeRelayConfig({ enabled: 'yes' }), /config\.relay\.enabled must be a boolean/);
+});
+
+test('directTools config controls six-tool visibility with relay-aware defaults', async (t) => {
+  const installs = JSON.parse(process.env.DSH_TEST_INSTALLS || '[]');
+  if (!installs.length) {
+    t.skip('Pass --dsh PATH to validate against a real installed DSH');
+    return;
+  }
+  const anchor = createRequire(path.join(installs[0], 'package.json'));
+  const { Context } = await import(pathToFileURL(anchor.resolve('@deepseek-ai/cordis')).href);
+  const plugin = require('../index.cjs');
+
+  for (const tc of [
+    { cfg: {}, expectedTools: 6, expectedSubagent: false },
+    { cfg: { relay: { enabled: true, registerSubagentTool: false } }, expectedTools: 0, expectedSubagent: false },
+    { cfg: { relay: { enabled: true, exposeDirectTools: true, registerSubagentTool: false } }, expectedTools: 6, expectedSubagent: false },
+    { cfg: { directTools: 'always', relay: { enabled: true, registerSubagentTool: false } }, expectedTools: 6, expectedSubagent: false },
+    { cfg: { directTools: 'never' }, expectedTools: 0, expectedSubagent: false },
+    { cfg: { relay: { enabled: true, registerSubagentTool: true } }, expectedTools: 0, expectedSubagent: true },
+  ]) {
+    const f = fixture();
+    const ctx = new Context();
+    t.after(async () => { await ctx.fiber.dispose(); });
+    const registered = new Map();
+    ctx.provide('tools', {
+      register(def) { registered.set(def.name, def); return () => { registered.delete(def.name); }; },
+      getAll() { return [...registered.values()]; },
+      get(n) { return registered.get(n); },
+    });
+    ctx.provide('llm', { registerAdapter() { return () => {}; } });
+    ctx.provide('agentPresets', { async register() { return async () => {}; }, async resolve() { return { id: 'codex-native-relay' }; } });
+    ctx.provide('subagents', {
+      getProvider: (name) => name === 'spawn' ? {
+        name: 'spawn',
+        continuable: true,
+        inheritsParentContext: false,
+        capabilities: { agentPreset: true, agentOptions: true, depthLimit: true },
+      } : undefined,
+      resolveMaxDepth: (d) => (typeof d === 'number' ? d : 1),
+      on: () => () => {},
+      maxActiveSubagents: 8,
+    });
+    ctx.provide('systemPrompt', { context() { return () => {}; }, section() { return () => {}; }, getContextOrder() { return 10; } });
+    const profileDir = path.join(f.root, 'profile');
+    fs.mkdirSync(profileDir, { recursive: true });
+    const yamlPath = path.join(profileDir, 'cordis.patch.yml');
+    fs.writeFileSync(yamlPath, '- id: existing-tool\n  name: "@deepseek-ai/dsh-tool-subagent"\n  config:\n    provider: codex\n    toolName: subagent_codex\n', 'utf8');
+    const beforeYaml = fs.readFileSync(yamlPath, 'utf8');
+    ctx.provide('profileContext', { installAnchor: path.join(installs[0], 'package.json'), dir: profileDir, home: f.root });
+    ctx.plugin({
+      name: 'test-plugin',
+      apply(c) {
+        plugin.apply(c, {
+          workspaceRoots: [f.cwd],
+          sandbox: 'workspace-write',
+          launcher: process.execPath,
+          launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')],
+          fixedVersion: '0.179.0',
+          ...tc.cfg,
+        });
+      },
+    });
+    // Allow async register + mount chain to settle.
+    for (let i = 0; i < 100; i += 1) {
+      if (tc.expectedSubagent && registered.has('subagent_codex') && registered.size === tc.expectedTools + 1) break;
+      if (!tc.expectedSubagent && registered.size === tc.expectedTools) {
+        await new Promise((r) => setTimeout(r, 150));
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(registered.has('codex_run') || registered.has('codex_native_run') || [...registered.keys()].some((k) => k.endsWith('run')), tc.expectedTools > 0);
+    const directCount = [...registered.keys()].filter((k) => /(?:codex_run|codex_wait|codex_steer|codex_interrupt|codex_respond|codex_status|codex_native_run|codex_native_wait|codex_native_steer|codex_native_interrupt|codex_native_respond|codex_native_status)$/.test(k)).length;
+    assert.equal(directCount, tc.expectedTools, `direct tools count for ${JSON.stringify(tc.cfg)}`);
+    assert.equal(registered.has('subagent_codex'), tc.expectedSubagent, `subagent_codex visibility for ${JSON.stringify(tc.cfg)} (logs: ${JSON.stringify(tc.logs || [])})`);
+    assert.equal(fs.readFileSync(yamlPath, 'utf8'), beforeYaml, 'mounting must never write profile YAML files');
+    await ctx.fiber.dispose();
+  }
 });
 
 test('relay preset exposes only the relay step tool and no DSH shell/file tools', () => {
@@ -251,7 +336,7 @@ test('relay adapter drives broker steps: running polls, completed yields final t
   assert.deepEqual(first[0], { type: 'block-start', index: 0, blockType: 'tool-call' });
   assert.equal(first[1].type, 'tool-call-delta');
   assert.equal(first[1].name, TOOL_NAME);
-  assert.equal(first[1].argumentsDelta, '{}');
+  assert.deepEqual(JSON.parse(first[1].argumentsDelta), { poll: 1 });
   assert.deepEqual(first[3], { type: 'finish', reason: { kind: 'tool-calls' } });
 
   // Feed tool results until the adapter stops with text.
@@ -526,4 +611,132 @@ test('relay tool registers and verifies child identity and hidden-tool enforceme
   assert.ok(result.threadId.length > 0);
   for (const cleanup of cleanups.reverse()) cleanup();
   broker.dispose();
+});
+
+test('in-memory disabling of conflicting loader tool row never writes YAML and restores on dispose', async (t) => {
+  const installs = JSON.parse(process.env.DSH_TEST_INSTALLS || '[]');
+  if (!installs.length) {
+    t.skip('Pass --dsh PATH to validate against a real installed DSH');
+    return;
+  }
+  const anchor = createRequire(path.join(installs[0], 'package.json'));
+  const { Context } = await import(pathToFileURL(anchor.resolve('@deepseek-ai/cordis')).href);
+  const loaderMod = await import(pathToFileURL(anchor.resolve('@deepseek-ai/cordis-plugin-loader')).href);
+  const includeMod = await import(pathToFileURL(anchor.resolve('@deepseek-ai/cordis-plugin-include')).href);
+  const { mountRelaySubagentTool } = require('../relay/mount-tool.cjs');
+
+  const f = fixture();
+  const profileDir = path.join(f.root, 'profile');
+  fs.mkdirSync(profileDir, { recursive: true });
+  // Mirror DSH profile node_modules layout so createResolve from profileDir can
+  // resolve @deepseek-ai/dsh-tool-subagent from the DSH installation tree.
+  const scopedDir = path.join(profileDir, 'node_modules', '@deepseek-ai');
+  fs.mkdirSync(scopedDir, { recursive: true });
+  fs.symlinkSync(path.dirname(anchor.resolve('@deepseek-ai/dsh-tool-subagent') + '/../..'), path.join(scopedDir, 'dsh-tool-subagent'), 'junction');
+  const rootYaml = path.join(profileDir, 'cordis.yml');
+  const patchYaml = path.join(profileDir, 'cordis.patch.yml');
+  fs.writeFileSync(rootYaml, '[]\n', 'utf8');
+  const patchText = [
+    '- id: tool-subagent-codex',
+    '  name: "@deepseek-ai/dsh-tool-subagent"',
+    '  config:',
+    '    provider: codex',
+    '    toolName: subagent_codex',
+    '    maxDepth: provider-managed',
+    '',
+  ].join('\n');
+  fs.writeFileSync(patchYaml, patchText, 'utf8');
+
+  const ctx = new Context();
+  t.after(async () => { await ctx.fiber.dispose(); });
+
+  // Provide minimal services from ONE parent plugin scope so every service consumer
+  // (loader entries and our mount helper called on that scope) shares the same instances.
+  const toolsRegistered = new Map();
+  const { EventEmitter } = require('node:events');
+  const subagentEvents = new EventEmitter();
+  const toolsSvc = {
+    register(d) { toolsRegistered.set(d.name, d); return () => toolsRegistered.delete(d.name); },
+    getAll: () => [...toolsRegistered.values()],
+    get: (n) => toolsRegistered.get(n),
+  };
+  const spawnProvider = { name: 'spawn', continuable: true, inheritsParentContext: false, capabilities: { agentPreset: true, agentOptions: true, depthLimit: true } };
+  const subagentsSvc = {
+    getProvider: (name) => name === 'codex' ? codexProvider : (name === 'spawn' ? spawnProvider : undefined),
+    resolveMaxDepth: (d) => (typeof d === 'number' ? d : undefined),
+    on: (ev, fn) => { subagentEvents.on(ev, fn); return () => subagentEvents.off(ev, fn); },
+    maxActiveSubagents: 8,
+  };
+  const codexProvider = { name: 'codex', continuable: false, inheritsParentContext: false, capabilities: { depthLimit: true } };
+  const promptSvc = { context() { return () => {}; }, getContextOrder() { return 10; } };
+
+  let mountFiber;
+  let scopeRef;
+  await new Promise((resolve) => {
+    ctx.plugin({
+      name: 'svc-parent',
+      apply(parentCtx) {
+        scopeRef = parentCtx;
+        parentCtx.provide('tools', toolsSvc);
+        parentCtx.provide('subagents', subagentsSvc);
+        parentCtx.provide('systemPrompt', promptSvc);
+        parentCtx.provide('agentPresets', {});
+        parentCtx.provide('profileContext', { installAnchor: path.join(installs[0], 'package.json'), dir: profileDir, home: f.root });
+        parentCtx.plugin(loaderMod.default, { baseUrl: pathToFileURL(rootYaml).href });
+        mountFiber = parentCtx.plugin({
+          name: 'relay-mount-owner',
+          inject: ['tools', 'subagents', 'systemPrompt', 'agentPresets', 'profileContext', 'loader'],
+          apply(ownCtx) {
+            // Defer until include entry's tool-subagent has mounted its external row.
+            setTimeout(async () => {
+              try {
+                const res = await mountRelaySubagentTool(ownCtx, normalizeRelayConfig({ enabled: true }), ownCtx.logger);
+                mountFiber.__mountResult = res;
+              } catch (e) {
+                mountFiber.__mountError = e;
+              }
+            }, 300);
+          },
+        });
+        resolve();
+      },
+    });
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  ctx.get('loader').builtins.include = includeMod.Include || includeMod.default;
+  ctx.get('loader').builtins.group = loaderMod.Group;
+  const loaderSvc = ctx.get('loader');
+  await loaderSvc.create({
+    id: 'include',
+    name: 'cordis:include',
+    config: { path: pathToFileURL(patchYaml).href },
+  });
+  await loaderSvc.await();
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(toolsRegistered.has('subagent_codex'), true, 'precondition: external provider codex tool row registered');
+
+  // Wait for mountRelaySubagentTool to complete inside mount-owner fiber.
+  for (let i = 0; i < 80 && !mountFiber.__mountResult && !mountFiber.__mountError; i += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(!mountFiber.__mountError, String(mountFiber.__mountError));
+  const res = mountFiber.__mountResult;
+  assert.ok(res, 'mount completed');
+  assert.equal(res.mounted, true);
+  assert.ok(res.disabledRows.includes('tool-subagent-codex'));
+  assert.equal(toolsRegistered.has('subagent_codex'), true, 'relay subagent_codex is registered in the shared tools map');
+  const relayDefRef = toolsRegistered.get('subagent_codex');
+
+  // Disk YAML files MUST be byte-identical.
+  assert.equal(fs.readFileSync(rootYaml, 'utf8'), '[]\n');
+  assert.equal(fs.readFileSync(patchYaml, 'utf8'), patchText, 'cordis.patch.yml must remain byte-identical after in-memory override');
+
+  // Dispose ONLY the mount owner fiber: relay's tool unregisters, and conflicting row is restored in memory.
+  await mountFiber.dispose();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.notEqual(toolsRegistered.get('subagent_codex'), relayDefRef, 'relay tool instance unregistered; original row definition (if provider re-present) restored, not relay');
+  assert.equal(fs.readFileSync(patchYaml, 'utf8'), patchText, 'restoring original row in memory must never write YAML');
+
+  await ctx.fiber.dispose();
+  void scopeRef;
 });

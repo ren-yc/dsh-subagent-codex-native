@@ -48,11 +48,34 @@ After installing, configure the plugin row explicitly, since a config override r
 | `networkAccess` | `true` | Passed explicitly in each `turn/start` sandbox policy |
 | `approvalTimeoutMs` | `20000` | Timeout in milliseconds for one auxiliary approval |
 | `toolPrefix` | `codex_` | Prefix for the six tool names |
-| `relay.enabled` | `false` | Enable the experimental local relay route (`codex-native-relay` adapter and `codex-native-relay` preset); disabled by default |
-| `relay.waitSliceMs` | `2000` | Bounded wait slice in milliseconds before the relay tool returns control to the child loop for message admission |
-| `relay.stateDir` | unset | Optional absolute directory for relay state snapshots and thread binding recovery |
+| `directTools` | `'auto'` | Exposure of the six direct tools: `'auto'` (on unless `relay.enabled`), `'always'`, or `'never'` |
+| `relay.enabled` | `false` | Enable the local relay route (`codex-native-relay` adapter, `codex-native-relay` preset, and relay `subagent_codex` tool); disabled by default |
+| `relay.registerSubagentTool` | `true` | When `relay.enabled`, mount `subagent_codex` in memory via `ctx.subagents` (`spawn` + the relay preset). Does not edit any YAML file; disables conflicting `tool-subagent` rows that offer `subagent_codex` in memory only and restores them on unload |
+| `relay.exposeDirectTools` | `false` | Keep exposing the six direct tools while `relay.enabled` is `true` (`directTools: 'always'` / `'never'` takes precedence) |
+| `relay.waitSliceMs` | `8000` | Bounded wait slice in milliseconds before the relay tool returns control to the child loop for message admission (new lead or browser messages wake it early) |
+| `relay.maxDepth` | `1` | Delegation depth limit passed to the `spawn` provider for relay `subagent_codex` |
+| `relay.uncertainBudgetMs` | `90000` | Maximum time to keep reconciling an unconfirmed Codex submission before failing that turn with a clear message (never blindly resending) |
+| `relay.stateDir` | unset | Optional absolute directory for atomic relay state snapshots. Codex thread bindings and processed message ids are also persisted in the child Session as ignorable plugin records (`plugin:dsh-subagent-codex-native/relay-state`) |
 
-When `relay.enabled` is `true`, the host registers the `codex-native-relay` `LlmAdapter` (`codex-relay-v1` model), the `codex-native-relay` agent preset, and a host broker that owns a dedicated Codex app-server per child thread. The preset exposes only `codex_relay_step` and binds only delegated subagent sessions (`origin: subagent`, depth >= 1, matching preset). `subagent_codex` itself is not declared by the default bundle patch while the relay is in prototype; mount a `tool-subagent` row with `provider: spawn`, `agentPreset: codex-native-relay` and `agentOptions: { provider: codex-native-relay, model: codex-relay-v1 }` in an isolated test profile to exercise it. The six `codex_native_*` tools above remain the supported interface.
+### Native relay subagent mode (`relay.enabled: true`)
+
+When `relay.enabled` is `true`, the host registers:
+
+- the `codex-native-relay` `LlmAdapter` (`codex-relay-v1` model), a deterministic adapter that performs no model API calls;
+- the `codex-native-relay` agent preset, which exposes only `codex_relay_step` and accepts only delegated subagent sessions (`origin: subagent`, `delegationDepth >= 1`, matching `parentSession` and preset);
+- a host broker giving each child its own Codex app-server process and one bound Codex thread, with bounded wait slices, same-thread follow-ups and permission intersection (`sandbox` intersected with the current DSH `sandboxPolicy` mode; `danger-full-access` is narrowed to `workspace-write`).
+
+In this mode `subagent_codex` is a **continuable DSH local subagent** (`spawn` provider) rather than the official one-shot Codex provider:
+
+- `list_agents`, `send_message`, `interrupt_agent` and native completion notices work like ordinary local DSH subagents; `subagent_codex` and the relay child stay inside DSH's catalog, UI and control tools.
+- While a Codex turn is running, new lead messages steer that turn (`turn/steer` with `expectedTurnId` and `clientUserMessageId`). If the turn finishes just before a steer lands, unsubmitted messages automatically start a new turn on the **same** Codex thread.
+- RPC timeouts or lost responses are never blindly retried: the broker reconciles against server turn/item history by `clientUserMessageId` (persisted in Codex's `paginated` history) and returns `uncertain` until delivery can be confirmed or ruled out.
+- Cancellations (tool signal abort, `interrupt_agent`, browser Stop) raise a per-child generation fence and interrupt the Codex turn; after cancellation the child can be continued on the same Codex thread.
+- Thread bindings and processed message ids are stored both in atomic `stateDir` snapshots and in ignorable plugin records on the child DSH Session, and reconciled on resume. If they disagree on `threadId`, or the bound Codex rollout is missing/corrupt, the relay fails explicitly rather than silently starting a replacement thread. Sandbox permissions are re-checked on every step and after recovery.
+- With `relay.enabled: true` the six direct tools are hidden by default; set `directTools: 'always'` or `relay.exposeDirectTools: true` to expose them alongside the relay.
+- Scope of the first relay version: text prompts and lead-to-child messaging. Reverse Codex-to-DSH collaboration tools, Team/workflow integration, structured output, multimodal inputs, model switching per child, and Codex internal transcript display are intentionally not included.
+
+When `relay.enabled` is `false` (default), nothing changes: `subagent_codex` is not mounted by this plugin and the six direct tools behave as documented below.
 
 ## Tools
 

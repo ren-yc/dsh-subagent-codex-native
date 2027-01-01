@@ -90,13 +90,28 @@ function latestRelayToolResult(messages) {
   return undefined;
 }
 
+/**
+ * Extract the structured relay JSON from a tool result. Accepts either raw JSON
+ * (for programmatic callers/tests) or the human-readable summary + fenced JSON
+ * block rendered by relay/tools.cjs for Web UI cards.
+ */
 function parseRelayToolResult(message) {
   const text = contentText(message?.content);
-  try {
-    return JSON.parse(text);
-  } catch {
-    return { status: message?.isError ? 'error' : 'unknown', text };
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{')) {
+    try { return JSON.parse(trimmed); } catch {}
   }
+  const fenceRe = /```(?:json)?\s*\n([\s\S]*?)\n```/g;
+  let match;
+  let lastBlock = null;
+  while ((match = fenceRe.exec(text)) !== null) lastBlock = match[1];
+  const candidates = lastBlock ? [lastBlock, text] : [text];
+  for (const candidate of candidates) {
+    const idx = candidate.lastIndexOf('\n{');
+    const probe = idx >= 0 ? candidate.slice(idx + 1) : candidate;
+    try { return JSON.parse(probe.trim()); } catch {}
+  }
+  return { status: message?.isError ? 'error' : 'unknown', text };
 }
 
 module.exports = {

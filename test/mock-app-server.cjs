@@ -102,11 +102,33 @@ async function handle(msg) {
     case 'thread/resume': {
       const thread = state.threads[p.threadId];
       if (!thread) { send({ id: msg.id, error: { code: -32000, message: 'no rollout found' } }); break; }
-      reply(msg.id, { thread: { id: thread.id, status: { type: thread.turns.at(-1)?.status === 'inProgress' ? 'active' : 'idle' } }, cwd: thread.cwd, model: 'mock-model' }); break;
+      if (control.missingRollout) { send({ id: msg.id, error: { code: -32000, message: `no rollout found for thread id ${p.threadId}` } }); break; }
+      const last = thread.turns.at(-1);
+      // Like real Codex after a process restart: a turn left inProgress by a dead
+      // process cannot continue running in this new process.
+      if (last && last.status === 'inProgress' && last.pid !== process.pid) {
+        last.status = 'interrupted';
+        save();
+      }
+      reply(msg.id, { thread: { id: thread.id, status: { type: last?.status === 'inProgress' && last.pid === process.pid ? 'active' : 'idle' } }, cwd: thread.cwd, model: 'mock-model' }); break;
     }
     case 'thread/turns/list': {
       if (control.listDelay) await new Promise(resolve => setTimeout(resolve, control.listDelay));
-      reply(msg.id, { data: (state.threads[p.threadId]?.turns || []).slice().reverse().slice(0, p.limit || 1), nextCursor: null }); break;
+      const list = (state.threads[p.threadId]?.turns || []).slice().reverse().slice(0, p.limit || 1);
+      const view = p.itemsView || 'summary';
+      const projected = list.map((t) => {
+        if (view === 'full' && !control.forceSummaryItems) {
+          if (control.omitClientId) return { ...t, items: t.items.map(i => i.type === 'userMessage' ? { ...i, clientId: null } : i) };
+          return t;
+        }
+        if (view === 'notLoaded') return { ...t, items: [], itemsView: 'notLoaded' };
+        // Mirror real Codex TurnItemsView::Summary: opening userMessage + final agentMessage.
+        const firstUser = t.items.find(i => i.type === 'userMessage');
+        const lastAgent = [...t.items].reverse().find(i => i.type === 'agentMessage');
+        const items = [firstUser, lastAgent].filter(Boolean).map(i => (i.type === 'userMessage' && control.omitClientId) ? { ...i, clientId: null } : i);
+        return { ...t, itemsView: 'summary', items };
+      });
+      reply(msg.id, { data: projected, nextCursor: null }); break;
     }
     case 'turn/start': {
       if (control.failStart) { send({ id: msg.id, error: { code: -32000, message: 'synthetic turn/start failure' } }); break; }
@@ -116,18 +138,73 @@ async function handle(msg) {
         thread.turns.at(-1).status = 'interrupted';
       }
       let task = {}; try { task = JSON.parse(p.input[0].text); } catch {}
-      const turn = { id: 'turn-' + state.nextTurn++, status: 'inProgress', items: [{ id: 'user-' + state.nextTurn, type: 'userMessage', content: [{ type: 'text', text: p.input[0].text }] }] };
+      const turn = {
+        id: 'turn-' + state.nextTurn++,
+        pid: process.pid,
+        status: 'inProgress',
+        items: [{ id: 'user-' + state.nextTurn, clientId: p.clientUserMessageId || null, type: 'userMessage', content: [{ type: 'text', text: p.input[0].text }] }],
+      };
       thread.turns.push(turn); save();
       event('turn/started', { threadId: thread.id, turn: { id: turn.id, status: turn.status } });
+      emitItem(thread, turn, turn.items[0]);
       if (task.early) await perform(thread, turn, task);
       if (control.startDelay) await new Promise(resolve => setTimeout(resolve, control.startDelay));
+      if (control.dropStartResponse) {
+        // Request processed (turn started, item persisted), response never sent.
+        if (!task.early) setImmediate(() => perform(thread, turn, task).catch(() => {}));
+        break;
+      }
+      if (control.dropStartWithoutDelivery) {
+        thread.turns.pop(); save();
+        send({ id: msg.id, error: { code: -32000, message: 'synthetic dropStartWithoutDelivery' } });
+        break;
+      }
       reply(msg.id, { turn });
       if (!task.early) setImmediate(() => perform(thread, turn, task).catch(e => { process.stderr.write(e.stack); process.exit(1); }));
       break;
     }
     case 'turn/steer': {
       const thread = state.threads[p.threadId], turn = thread.turns.at(-1);
-      reply(msg.id, { turnId: turn.id }); complete(thread, turn, p.input[0].text); break;
+      if (!turn) { send({ id: msg.id, error: { code: -32600, message: 'no active turn to steer' } }); break; }
+      const behavior = control.steerBehavior || 'default';
+      if (behavior === 'complete_then_drop_response') {
+        complete(thread, turn, control.completeText || 'completed before steer could land');
+        break; // no response sent; steer definitely not delivered
+      }
+      if (behavior === 'complete_then_reject') {
+        complete(thread, turn, control.completeText || 'original turn completed just before steer', 'completed');
+        send({ id: msg.id, error: { code: -32600, message: `expected active turn id \`${turn.id}\` but found none (no active turn to steer)` } });
+        break;
+      }
+      if (turn.status !== 'inProgress') {
+        send({ id: msg.id, error: { code: -32600, message: 'no active turn to steer' } });
+        break;
+      }
+      const text = p.input[0].text;
+      const userItem = { id: 'steer-user-' + (++state.nextTurn) + '-' + Date.now(), clientId: p.clientUserMessageId || null, type: 'userMessage', content: [{ type: 'text', text }] };
+      if (behavior !== 'drop_without_delivery' && behavior !== 'hang_no_delivery' && behavior !== 'complete_then_drop_response') {
+        emitItem(thread, turn, userItem);
+      }
+      if (control.steerDelayMs) await new Promise(resolve => setTimeout(resolve, control.steerDelayMs));
+      if (behavior === 'drop_response' || behavior === 'hang_after_delivery') {
+        // Delivered and persisted, but response is never sent (client times out).
+        if (behavior === 'drop_response' && control.completeAfterSteer !== false) {
+          complete(thread, turn, 'steered completion: ' + text);
+        }
+        break;
+      }
+      if (behavior === 'drop_without_delivery') {
+        send({ id: msg.id, error: { code: -32000, message: 'synthetic steer rejected before delivery' } });
+        break;
+      }
+      if (behavior === 'hang_no_delivery') {
+        // Never deliver to turn items and never reply -> client times out while turn stays inProgress.
+        break;
+      }
+      reply(msg.id, { turnId: turn.id });
+      if (behavior === 'steer_and_complete' || control.completeOnSteer) complete(thread, turn, control.steerReplyPrefix ? control.steerReplyPrefix + text : text);
+      else if (!control.noDefaultSteerComplete) complete(thread, turn, control.steerReplyPrefix ? control.steerReplyPrefix + text : text);
+      break;
     }
     case 'turn/interrupt': {
       const thread = state.threads[p.threadId], turn = thread.turns.find(t => t.id === p.turnId);

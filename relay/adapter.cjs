@@ -104,7 +104,7 @@ class RelayLlmAdapter {
   async resolveModel(provider, model, signal) {
     if (signal?.aborted) throw abortError(signal);
     if (model !== this.model) {
-      throw new Error(`codex-native-relay: unsupported model "${model}" (expected "${this.model}")`);
+      throw new Error(`codex-native-relay: unsupported model "${model}" (expected "${this.model}"); relay child sessions are bound to a fixed local Codex worker route and do not support model switching`);
     }
     return {
       provider,
@@ -130,7 +130,11 @@ class RelayLlmAdapter {
 
   *yieldRelayCall(sessionId) {
     const call = this.broker.nextToolCall(sessionId);
-    const argumentText = '{}';
+    // Passing a distinct monotonic `poll` sequence number ensures DSH's repeat-tool
+    // reminder (which keys on identical tool name + arguments) never mistakes
+    // normal long-running Codex polling for a stuck loop and injects alarming
+    // "repeating tool call" bubbles into the user-visible Session UI.
+    const argumentText = JSON.stringify({ poll: call.sequence });
     yield { type: 'block-start', index: 0, blockType: 'tool-call' };
     yield {
       type: 'tool-call-delta',
@@ -145,6 +149,41 @@ class RelayLlmAdapter {
       block: { type: 'tool-call', id: call.id, name: TOOL_NAME, arguments: argumentText },
     };
     yield { type: 'finish', reason: { kind: 'tool-calls' } };
+  }
+
+  /**
+   * Check whether the child Session's `next-turn` inbox currently holds unclaimed
+   * messages (e.g. a user pressing plain Enter in Web UI with busyEnter='queue').
+   * Because our relay adapter otherwise stays inside ONE DSH turn polling until
+   * Codex finishes, `next-turn` messages would not be admitted by DSH loop until
+   * then. Replaying inbox splice events gives the exact current `next-turn` list
+   * without touching private Agent internals.
+   */
+  hasPendingNextTurnItems(sessionId, messages) {
+    try {
+      const session = this.broker.sessionOf(sessionId);
+      if (!session) return false;
+      const events = typeof session.ownEvents === 'function' ? session.ownEvents() : [];
+      let nextTurn = [];
+      for (const ev of events) {
+        if (ev?.type !== 'agent/inbox/spliced' || ev.data?.target !== 'next-turn') continue;
+        const start = Number(ev.data.start) || 0;
+        const removed = Number(ev.data.removedCount) || 0;
+        const inserted = Array.isArray(ev.data.inserted) ? ev.data.inserted : [];
+        nextTurn.splice(start, removed, ...inserted);
+      }
+      if (!nextTurn.length) return false;
+      const knownIds = new Set();
+      for (const m of messages || []) if (m?.id !== undefined) knownIds.add(String(m.id));
+      return nextTurn.some((m) => {
+        if (!m) return false;
+        const kind = m.source?.kind;
+        if (kind !== undefined && kind !== 'user' && kind !== 'agent-message') return false;
+        return !(m.id !== undefined && knownIds.has(String(m.id)));
+      });
+    } catch {
+      return false;
+    }
   }
 
   async *stream(options) {
@@ -181,14 +220,29 @@ class RelayLlmAdapter {
     const latestResult = latestRelayToolResult(messages);
     if (latestResult) {
       if (latestResult.message.isError) {
-        throw new Error(`codex_relay_step failed: ${contentText(latestResult.message.content) || 'unknown tool error'}`);
+        // A cancelled tool call (e.g. user pressed Stop) carries isError=true.
+        // Yield a short normal stop text instead of throwing a second LLM error,
+        // so the child settles cleanly and DSH emits an accurate stopped notice.
+        const text = contentText(latestResult.message.content) || 'Codex relay step was interrupted.';
+        this.broker.recordFinal(sessionId, text);
+        yield* this.yieldText(text);
+        return;
       }
       const parsed = parseRelayToolResult(latestResult.message);
       const status = parsed.status;
-      if (status === 'running' || status === 'waitingForInput') {
-        // Always poll again inside the same child turn; bounded relay slices
-        // return to the loop so newly queued lead messages are admitted first.
+      if (status === 'running' || status === 'waitingForInput' || status === 'uncertain') {
+        // If the user queued a message on `next-turn` (plain Enter in Web UI),
+        // finish this DSH turn right now so DSH loop immediately starts the next
+        // DSH turn and admits that message into the running Codex turn via steer.
+        if (this.hasPendingNextTurnItems(sessionId, messages)) {
+          yield* this.yieldText('Yielding this turn to deliver your queued message to the running Codex worker.');
+          return;
+        }
         yield* this.yieldRelayCall(sessionId);
+        return;
+      }
+      if (status === 'yield-turn') {
+        yield* this.yieldText(parsed.text || 'Yielding this turn to deliver your queued message to the Codex worker.');
         return;
       }
       if (status === 'completed' || status === 'failed' || status === 'aborted') {

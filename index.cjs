@@ -1930,7 +1930,10 @@ class Controller {
 
   async fetchLatestTurns(tid, limit = 1, timeoutMs = 8000) {
     try {
-      const r = await this.client.call('thread/turns/list', { threadId: tid, limit, sortDirection: 'desc' }, timeoutMs);
+      // Codex defaults thread/turns/list to itemsView=summary (opening prompt +
+      // final message only), which omits steered user messages and intermediate
+      // command/file items. Request full items explicitly.
+      const r = await this.client.call('thread/turns/list', { threadId: tid, limit, sortDirection: 'desc', itemsView: 'full' }, timeoutMs);
       if (Array.isArray(r?.data)) return r.data;
     } catch {}
     return [];
@@ -1976,7 +1979,7 @@ class Controller {
   }
 
   // Starts ONE new turn on thread. Holds turnLocks ONLY for load+start RPC (never across wait!).
-  async startTurnForThread(tid, { prompt, model, effort, cwd, signal }, exec) {
+  async startTurnForThread(tid, { prompt, model, effort, cwd, signal, clientUserMessageId, timeoutMs = 30000 }, exec) {
     this.attachContext(tid, exec);
     const turnId = await acquireKeyedLock(this.turnLocks, tid, async () => {
       await this.ensureLoaded(tid, { cwd, model }, signal);
@@ -2005,12 +2008,13 @@ class Controller {
       };
       if (model) params.model = model;
       if (effort) params.effort = effort;
+      if (isNonEmptyString(clientUserMessageId)) params.clientUserMessageId = clientUserMessageId;
 
       let r;
       let turnStartSent = false;
       try {
         turnStartSent = true;
-        r = await this.client.call('turn/start', params, 30000, signal);
+        r = await this.client.call('turn/start', params, timeoutMs, signal);
       } catch (err) {
         if (signal?.aborted && turnStartSent) {
           // This call held the turn lock and verified the thread idle before sending. If the server did start
@@ -2027,6 +2031,7 @@ class Controller {
             }
           } catch {}
         }
+        try { err.turnRpcSent = true; } catch {}
         throw err;
       }
       const myTurnId = r?.turn?.id;
@@ -2058,6 +2063,7 @@ class Controller {
         this.fireInterruptImmediate(tid, myTurnId);
         const e = signal.reason || new Error('aborted');
         e.turnStartedByThisCall = true;
+        e.turnId = myTurnId;
         throw e;
       }
       return myTurnId;
@@ -2074,10 +2080,12 @@ class Controller {
     return p.then(() => true);
   }
 
-  async steer(tid, prompt, signal) {
+  async steer(tid, prompt, signal, options = {}) {
     if (signal?.aborted) throw new Error('steer cancelled');
     const s = this.threads.get(tid);
-    let turnId = (s?.status === 'inProgress') ? (s.activeTurnId || s.turnId) : null;
+    let turnId = isNonEmptyString(options.expectedTurnId)
+      ? options.expectedTurnId
+      : ((s?.status === 'inProgress') ? (s.activeTurnId || s.turnId) : null);
     if (!turnId) {
       await this.ensureLoaded(tid, {}, signal);
       const latest = await this.getServerLatestTurn(tid, 6000);
@@ -2085,9 +2093,16 @@ class Controller {
     }
     if (signal?.aborted) throw new Error('steer cancelled');
     if (!turnId) throw new Error(`thread ${tid} has no active turn to steer (use codex_run with thread_id to start a new turn)`);
-    await this.client.call('turn/steer', {
+    const params = {
       threadId: tid, expectedTurnId: turnId, input: [{ type: 'text', text: prompt, text_elements: [] }],
-    }, 30000, signal);
+    };
+    if (isNonEmptyString(options.clientUserMessageId)) params.clientUserMessageId = options.clientUserMessageId;
+    try {
+      return await this.client.call('turn/steer', params, options.timeoutMs || 30000, signal);
+    } catch (err) {
+      try { err.steerRpcSent = true; } catch {}
+      throw err;
+    }
   }
 
   async _interruptTurn(tid, effectiveTurnId, signal) {
@@ -2730,6 +2745,15 @@ function validateConfig(rawConfig) {
     approvalTimeoutMs = cfg.approvalTimeoutMs;
   }
   const relay = normalizeRelayConfig(cfg.relay);
+  const directTools = cfg.directTools === undefined ? 'auto' : cfg.directTools;
+  if (!['auto', 'always', 'never'].includes(directTools)) {
+    throw new Error(`config.directTools must be 'auto', 'always' or 'never' (got ${String(directTools)})`);
+  }
+  // Priority: explicit directTools 'always'/'never' > relay.exposeDirectTools > auto.
+  // Default (auto + relay.enabled) hides the six direct tools while keeping them
+  // available via directTools: 'always' (or relay.exposeDirectTools: true).
+  const exposeDirectTools = directTools === 'always'
+    || (directTools === 'auto' && (relay.enabled ? relay.exposeDirectTools : true));
   const fixedVersion = cfg.launcher
     ? (isNonEmptyString(cfg.fixedVersion) ? cfg.fixedVersion : '0.179.0')
     : undefined;
@@ -2745,6 +2769,8 @@ function validateConfig(rawConfig) {
     extraArgs,
     approvalTimeoutMs,
     clientName: isNonEmptyString(cfg.clientName) ? cfg.clientName : 'codex-tui',
+    directTools,
+    exposeDirectTools,
     relay,
   };
 }
@@ -2972,7 +2998,7 @@ function apply(ctx, rawConfig) {
 
   // Register tools inside ONE managed ctx.effect so all lifetimes clean up together.
   ctx.effect(() => {
-    const disposers = tools.map((t) => ctx.tools.register(makeToolDef(t)));
+    const disposers = config.exposeDirectTools ? tools.map((t) => ctx.tools.register(makeToolDef(t))) : [];
     return () => {
       for (const d of disposers) { try { d(); } catch {} }
       controller.dispose();
