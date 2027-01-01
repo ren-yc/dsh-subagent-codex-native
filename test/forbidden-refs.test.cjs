@@ -46,4 +46,8 @@ test('forbidden-refs is not confused by regex literals, char classes or template
   assert.equal(scanner.scanSource('x.cjs', `const url = "https://example.invalid/${sampleCode}";\n`).length, 0);
   assert.equal(scanner.scanSource('x.cjs', `return /${sampleCode}/.test(x);\n`).length, 0);
   assert.equal(scanner.scanSource('x.cjs', `const t = \`code ${sampleCode} \${"${sampleCode}"}\`; // ${sampleCode}\n`).length, 1);
+  assert.equal(scanner.scanSource('x.cjs', `if (ok) /["a]/.test(x); // ${sampleCode}\n`).length, 1);
+  assert.equal(scanner.scanSource('x.cjs', `while (ok) /["a]/.test(x); // ${sampleCode}\n`).length, 1);
+  assert.equal(scanner.scanSource('x.cjs', `function f() {} /["a]/.test(x); // ${sampleCode}\n`).length, 1);
+  assert.equal(scanner.scanSource('x.cjs', `const q = (x) / 2; // ${sampleCode}\n`).length, 1);
 });

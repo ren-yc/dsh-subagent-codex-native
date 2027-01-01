@@ -85,8 +85,11 @@ function extractJsComments(source) {
   let bufferLine = 1;
   let mode = 'code';
   const templateStack = [];
+  const parenStack = [];
+  const braceStack = [];
   let lastSig = '';
   let lastWord = '';
+  let afterCloseParen = false;
   const flush = () => {
     if (buffer.trim()) segments.push({ line: bufferLine, text: buffer });
     buffer = '';
@@ -96,8 +99,14 @@ function extractJsComments(source) {
   const canStartRegex = () => {
     if (!lastSig) return true;
     if ('([{,:;=!&|?+-*%^~<>'.includes(lastSig)) return true;
+    if (afterCloseParen) return true;
     if (lastSig === '}' || lastSig === ')' || lastSig === ']') return false;
     return Boolean(lastWord) && ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'new', 'yield', 'await', 'else', 'do'].includes(lastWord);
+  };
+  const noteSig = (ch, word = '') => {
+    afterCloseParen = false;
+    lastSig = ch;
+    lastWord = word;
   };
   const skipQuoted = (quote) => {
     index += 1;
@@ -190,7 +199,7 @@ function extractJsComments(source) {
       if (ch === '`') {
         index += 1;
         mode = 'code';
-        lastSig = '`';
+        noteSig('`');
         lastWord = '';
         continue;
       }
@@ -229,23 +238,20 @@ function extractJsComments(source) {
           lastWord = '';
         } else {
           skipQuoted(ch);
-          lastSig = ch;
-          lastWord = '';
+        noteSig(ch);
         }
         continue;
       }
       if (ch === '/' && canStartRegex()) {
         skipRegex();
-        lastSig = '/';
-        lastWord = '';
+        noteSig('/');
         continue;
       }
       if (templateStack.length) {
         if (ch === '{') {
           templateStack[templateStack.length - 1] += 1;
           index += 1;
-          lastSig = ch;
-          lastWord = '';
+          noteSig(ch);
           continue;
         }
         if (ch === '}') {
@@ -255,10 +261,35 @@ function extractJsComments(source) {
             templateStack.pop();
             mode = 'template';
           }
-          lastSig = ch;
-          lastWord = '';
+          noteSig(ch);
           continue;
         }
+      }
+      if (ch === '(') {
+        parenStack.push(Boolean(lastWord && ['if', 'while', 'for', 'with', 'switch', 'catch'].includes(lastWord)));
+        noteSig(ch);
+        index += 1;
+        continue;
+      }
+      if (ch === ')') {
+        const control = parenStack.pop() === true;
+        noteSig(')');
+        if (control) afterCloseParen = true;
+        index += 1;
+        continue;
+      }
+      if (ch === '{') {
+        braceStack.push(lastSig === ')' || lastSig === '=>' || lastSig === ';' || lastSig === '{' || lastSig === '}');
+        noteSig(ch);
+        index += 1;
+        continue;
+      }
+      if (ch === '}') {
+        const blockBrace = braceStack.pop() === true;
+        noteSig('}');
+        if (blockBrace) afterCloseParen = true;
+        index += 1;
+        continue;
       }
       if (ch === '\n') {
         line += 1;
@@ -274,18 +305,21 @@ function extractJsComments(source) {
         index += 1;
         while (index < source.length && isIdentPart(source[index])) index += 1;
         lastWord = source.slice(start, index);
-        lastSig = source[index - 1];
+        noteSig(source[index - 1], lastWord);
         continue;
       }
       if (/[0-9]/.test(ch)) {
         index += 1;
         while (index < source.length && /[0-9A-Za-z_.]/.test(source[index])) index += 1;
-        lastSig = '0';
-        lastWord = '';
+        noteSig('0');
         continue;
       }
-      lastSig = ch;
-      lastWord = '';
+      if (ch === '-' && next === '>') {
+        index += 2;
+        noteSig('=>');
+        continue;
+      }
+      noteSig(ch);
       index += 1;
       continue;
     }
