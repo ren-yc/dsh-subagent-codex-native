@@ -1,0 +1,33 @@
+{
+  "name": "dsh-subagent-codex-native",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DSH Host plugin for resumable native Codex app-server subagents.",
+  "main": "./index.cjs",
+  "exports": {
+    ".": "./index.cjs",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.3.0-rc.5 <0.5.0-0"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" }
+  },
+  "files": [
+    "index.cjs",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "scripts/test.cjs",
+    "test/*.cjs"
+  ],
+  "scripts": {
+    "test": "node scripts/test.cjs"
+  }
+}

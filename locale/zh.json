@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "原生 Codex 子代理",
+    "description": "通过独立本机 Codex CLI >=0.179.0 执行编程任务，提供 codex_run、codex_wait、codex_steer、codex_interrupt、codex_respond、codex_status 六个工具，支持跨重启续跑。默认允许联网，工作目录和沙箱配置约束执行范围。DSH 0.4 的 auxiliaryModel 与 llm 服务激活后，权限审批会产生独立的辅助模型调用；服务未提供时使用确定性白名单。正常使用时 Codex 使用自身登录与配置。禁用插件会终止其子进程并移除工具。配置与临时 --patch 加载方式见 README。"
+  }
+}
