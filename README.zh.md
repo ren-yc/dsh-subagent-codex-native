@@ -48,6 +48,11 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 | `networkAccess` | `true` | 在每次 `turn/start` 的 sandboxPolicy 中显式传入 |
 | `approvalTimeoutMs` | `20000` | 一次辅助审批的超时时间（毫秒） |
 | `toolPrefix` | `codex_` | 六个工具的名称前缀 |
+| `relay.enabled` | `false` | 启用实验性本地 relay 路由（`codex-native-relay` adapter 与 `codex-native-relay` preset）；当前执行有界 relay 探针，尚未通过 relay 运行 Codex worker turn |
+| `relay.waitSliceMs` | `2000` | 预留给 worker turn 轮询的 relay 分片毫秒数 |
+| `relay.stateDir` | 未设置 | relay 状态快照的可选绝对目录 |
+
+当 `relay.enabled` 为 `true` 时，Host 注册 `codex-native-relay` `LlmAdapter`（模型 `codex-relay-v1`）和 `codex-native-relay` Agent preset。该 preset 只暴露 `codex_relay_step`，且只绑定委派子代理会话（`origin: subagent`、深度不小于 1、preset 匹配）。relay 默认关闭且仍处于原型阶段；上述六个 `codex_native_*` 工具仍是受支持的接口。
 
 ## 工具
 

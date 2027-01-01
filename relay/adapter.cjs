@@ -1,6 +1,7 @@
 'use strict';
 
-const { MODEL, PROVIDER, TOOL_NAME } = require('./constants.cjs');
+const { MODEL, PRESET_ID, PROVIDER, TOOL_NAME } = require('./constants.cjs');
+const { assertDelegatedChild } = require('./identity.cjs');
 
 function contentText(content) {
   if (!Array.isArray(content)) return '';
@@ -56,10 +57,11 @@ function titleFromRequest(options) {
 }
 
 class RelayLlmAdapter {
-  constructor({ broker, provider = PROVIDER, model = MODEL, logger }) {
+  constructor({ broker, provider = PROVIDER, model = MODEL, preset = PRESET_ID, logger }) {
     this.broker = broker;
     this.provider = provider;
     this.model = model;
+    this.preset = preset;
     this.logger = logger;
   }
 
@@ -73,6 +75,19 @@ class RelayLlmAdapter {
       maxRetries: 0,
       retryableCodes: [],
       backoff: { initialDelayMs: 1, maxDelayMs: 1, jitterRatio: 0 },
+    };
+  }
+
+  imageRequestPricing() {
+    return undefined;
+  }
+
+  imageRequestTarget(_provider, _model, image) {
+    return {
+      width: image.width,
+      height: image.height,
+      maxImageBytes: image.bytes,
+      imageTargetBytes: image.bytes,
     };
   }
 
@@ -128,19 +143,17 @@ class RelayLlmAdapter {
     const messages = Array.isArray(options.messages) ? options.messages : [];
     const toolNames = Array.isArray(options.tools) ? options.tools.map((tool) => tool?.name).filter(Boolean) : [];
     const header = this.broker.sessionHeader(sessionId);
+    assertDelegatedChild({ sessionId, header, expectedPreset: this.preset });
+
+    if (!toolNames.includes(TOOL_NAME)) {
+      throw new Error(`codex-native-relay: the relay preset did not offer the required tool "${TOOL_NAME}"`);
+    }
     this.broker.noteAdapterCall(sessionId, {
       toolNames,
       messageCount: messages.length,
       lastRole: messages[messages.length - 1]?.role,
       header,
     });
-
-    if (!toolNames.includes(TOOL_NAME)) {
-      throw new Error(`codex-native-relay: the relay preset did not offer the required tool "${TOOL_NAME}"`);
-    }
-    if (!header?.parentSession) {
-      throw new Error('codex-native-relay: the relay route is only valid for a delegated child session');
-    }
 
     const lastMessage = messages[messages.length - 1];
     const lastCall = findLastRelayCall(messages);

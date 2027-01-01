@@ -1,6 +1,9 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const { pathToFileURL } = require('node:url');
 const {
   MODEL,
   PRESET_ID,
@@ -73,6 +76,8 @@ test('relay config defaults and validation', () => {
   assert.equal(enabled.enabled, true);
   assert.equal(enabled.waitSliceMs, 25);
   assert.equal(enabled.stateDir, process.cwd());
+  assert.throws(() => normalizeRelayConfig('yes'), /config\.relay must be an object/);
+  assert.throws(() => normalizeRelayConfig({ enabled: 'yes' }), /config\.relay\.enabled must be a boolean/);
 });
 
 test('relay preset exposes only the relay step tool and no DSH shell/file tools', () => {
@@ -168,8 +173,110 @@ test('relay adapter requires the relay tool and a delegated child session', asyn
   );
   const parentBroker = new RelayBroker({ config: { relay: {} }, logger: null, ctx: childContext(childHeader({ parentSession: undefined })) });
   const parentAdapter = new RelayLlmAdapter({ broker: parentBroker });
-  await assert.rejects(() => collect(parentAdapter.stream(firstRequest())), /delegated child session/);
+  await assert.rejects(() => collect(parentAdapter.stream(firstRequest())), /parent session/);
   await assert.rejects(() => collect(adapter.stream(firstRequest({ sessionId: undefined }))), /session id is required/);
+  for (const origin of ['side', 'rewind']) {
+    const sideBroker = new RelayBroker({
+      config: { relay: {} },
+      logger: null,
+      ctx: childContext(childHeader({ origin })),
+    });
+    await assert.rejects(() => collect(new RelayLlmAdapter({ broker: sideBroker }).stream(firstRequest())), /origin=/);
+    assert.equal(sideBroker.getState('child-1'), undefined, `state must not be created for ${origin} session`);
+  }
+  const otherPresetBroker = new RelayBroker({
+    config: { relay: {} },
+    logger: null,
+    ctx: childContext(childHeader({ agentPreset: 'standard' })),
+  });
+  await assert.rejects(() => collect(new RelayLlmAdapter({ broker: otherPresetBroker }).stream(firstRequest())), /requires preset/);
+  assert.equal(otherPresetBroker.getState('child-1'), undefined);
+  const noDepthBroker = new RelayBroker({
+    config: { relay: {} },
+    logger: null,
+    ctx: childContext(childHeader({ delegationDepth: 0 })),
+  });
+  await assert.rejects(() => collect(new RelayLlmAdapter({ broker: noDepthBroker }).stream(firstRequest())), /delegationDepth/);
+  assert.equal(noDepthBroker.getState('child-1'), undefined);
+});
+
+test('relay adapter implements LlmAdapter image pricing and target defaults', async () => {
+  const broker = new RelayBroker({ config: { relay: {} }, logger: null, ctx: childContext(childHeader()) });
+  const adapter = new RelayLlmAdapter({ broker });
+  assert.equal(adapter.imageRequestPricing(PROVIDER, MODEL), undefined);
+  const image = { width: 640, height: 480, bytes: 12345 };
+  assert.deepEqual(adapter.imageRequestTarget(PROVIDER, MODEL, image), {
+    width: 640,
+    height: 480,
+    maxImageBytes: 12345,
+    imageTargetBytes: 12345,
+  });
+});
+
+test('relay adapter works with real DSH LlmRuntime image pricing lookup', async (t) => {
+  const installs = JSON.parse(process.env.DSH_TEST_INSTALLS || '[]');
+  if (!installs.length) {
+    t.skip('Pass --dsh PATH to validate against a real installed DSH');
+    return;
+  }
+  const anchor = createRequire(path.join(installs[0], 'package.json'));
+  const { LlmRuntime } = await import(pathToFileURL(anchor.resolve('@deepseek-ai/dsh-llm')).href);
+  const broker = new RelayBroker({ config: { relay: {} }, logger: null, ctx: childContext(childHeader()) });
+  const adapter = new RelayLlmAdapter({ broker });
+  const runtimeLike = { adapters: new Map([[PROVIDER, { adapter }]]) };
+  assert.doesNotThrow(() => LlmRuntime.prototype.imageRequestPricing.call(runtimeLike, PROVIDER, MODEL));
+});
+
+test('host preset registration is cleaned up when fiber disposes mid-register or register fails', async (t) => {
+  const installs = JSON.parse(process.env.DSH_TEST_INSTALLS || '[]');
+  if (!installs.length) {
+    t.skip('Pass --dsh PATH to validate against a real installed DSH');
+    return;
+  }
+  const anchor = createRequire(path.join(installs[0], 'package.json'));
+  const { Context } = await import(pathToFileURL(anchor.resolve('@deepseek-ai/cordis')).href);
+  const { applyRelayHost } = require('../relay/host.cjs');
+
+  for (const fail of [false, true]) {
+    const ctx = new Context();
+    t.after(() => ctx.fiber.dispose());
+    const routes = new Set();
+    const presets = new Set();
+    let signalStart;
+    const started = new Promise((resolve) => { signalStart = resolve; });
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    ctx.provide('llm', {
+      registerAdapter(ids) {
+        for (const id of ids) routes.add(id);
+        return () => { for (const id of ids) routes.delete(id); };
+      },
+    });
+    ctx.provide('agentPresets', {
+      async register(def) {
+        signalStart();
+        await gate;
+        if (fail) throw new Error('synthetic preset conflict');
+        presets.add(def.id);
+        return async () => { presets.delete(def.id); };
+      },
+    });
+    const fiber = ctx.plugin({
+      name: 'relay-lifecycle-test',
+      apply(c) {
+        applyRelayHost(c, { relay: normalizeRelayConfig({ enabled: true }), workspaceRoots: ['C:/workspace'] });
+      },
+    });
+    await started;
+    const disposal = fiber.dispose();
+    release();
+    await disposal;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(routes.size, 0);
+    assert.equal(presets.size, 0, `preset must not leak (fail=${fail})`);
+    await ctx.fiber.dispose();
+    assert.equal(presets.size, 0);
+  }
 });
 
 test('lastUserText ignores runtime context and skill-catalog messages', () => {

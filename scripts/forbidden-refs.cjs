@@ -68,11 +68,9 @@ function collectHits(filePath, lineNumber, text, { prose = true } = {}) {
   if (text.includes(ALLOW_MARKER)) return [];
   let stripped = text;
   for (const pattern of EXEMPT) stripped = stripped.replace(pattern, ' ');
-  const isMarkdown = filePath.toLowerCase().endsWith('.md');
   const matched = [];
   for (const [rule, pattern] of RULES) {
     if (rule === '字母码+冒号' && !prose) continue;
-    if (rule === '章节引用' && isMarkdown) continue;
     if (pattern.test(stripped)) matched.push(rule);
   }
   if (!matched.length) return [];
@@ -86,47 +84,73 @@ function extractJsComments(source) {
   let buffer = '';
   let bufferLine = 1;
   let mode = 'code';
+  const templateStack = [];
+  let lastSig = '';
+  let lastWord = '';
   const flush = () => {
     if (buffer.trim()) segments.push({ line: bufferLine, text: buffer });
     buffer = '';
   };
+  const isIdentStart = (ch) => /[A-Za-z_$]/.test(ch);
+  const isIdentPart = (ch) => /[A-Za-z0-9_$]/.test(ch);
+  const canStartRegex = () => {
+    if (!lastSig) return true;
+    if ('([{,:;=!&|?+-*%^~<>'.includes(lastSig)) return true;
+    if (lastSig === '}' || lastSig === ')' || lastSig === ']') return false;
+    return Boolean(lastWord) && ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'new', 'yield', 'await', 'else', 'do'].includes(lastWord);
+  };
+  const skipQuoted = (quote) => {
+    index += 1;
+    while (index < source.length) {
+      const c = source[index];
+      if (c === '\\') {
+        if (source[index + 1] === '\n') line += 1;
+        index += 2;
+        continue;
+      }
+      if (c === quote) {
+        index += 1;
+        return;
+      }
+      if (c === '\n') line += 1;
+      index += 1;
+    }
+  };
+  const skipRegex = () => {
+    index += 1;
+    let inClass = false;
+    while (index < source.length) {
+      const c = source[index];
+      if (c === '\\') {
+        index += 2;
+        continue;
+      }
+      if (c === '[') {
+        inClass = true;
+        index += 1;
+        continue;
+      }
+      if (c === ']') {
+        inClass = false;
+        index += 1;
+        continue;
+      }
+      if (c === '/' && !inClass) {
+        index += 1;
+        while (index < source.length && /[a-z]/i.test(source[index])) index += 1;
+        return;
+      }
+      if (c === '\n') {
+        line += 1;
+        index += 1;
+        return;
+      }
+      index += 1;
+    }
+  };
   while (index < source.length) {
     const ch = source[index];
     const next = source[index + 1];
-    if (mode === 'code') {
-      if (ch === '/' && next === '/') {
-        mode = 'line';
-        bufferLine = line;
-        index += 2;
-        continue;
-      }
-      if (ch === '/' && next === '*') {
-        mode = 'block';
-        bufferLine = line;
-        index += 2;
-        continue;
-      }
-      if (ch === '"' || ch === "'" || ch === '`') {
-        const quote = ch;
-        index += 1;
-        while (index < source.length) {
-          if (source[index] === '\\') {
-            index += 2;
-            continue;
-          }
-          if (source[index] === quote) {
-            index += 1;
-            break;
-          }
-          if (source[index] === '\n') line += 1;
-          index += 1;
-        }
-        continue;
-      }
-      if (ch === '\n') line += 1;
-      index += 1;
-      continue;
-    }
     if (mode === 'line') {
       if (ch === '\n') {
         flush();
@@ -139,21 +163,132 @@ function extractJsComments(source) {
       index += 1;
       continue;
     }
-    if (ch === '*' && next === '/') {
-      flush();
-      mode = 'code';
-      index += 2;
-      continue;
-    }
-    if (ch === '\n') {
-      flush();
-      line += 1;
-      bufferLine = line;
+    if (mode === 'block') {
+      if (ch === '*' && next === '/') {
+        flush();
+        mode = 'code';
+        index += 2;
+        continue;
+      }
+      if (ch === '\n') {
+        flush();
+        line += 1;
+        bufferLine = line;
+        index += 1;
+        continue;
+      }
+      buffer += ch;
       index += 1;
       continue;
     }
-    buffer += ch;
-    index += 1;
+    if (mode === 'template') {
+      if (ch === '\\') {
+        if (next === '\n') line += 1;
+        index += 2;
+        continue;
+      }
+      if (ch === '`') {
+        index += 1;
+        mode = 'code';
+        lastSig = '`';
+        lastWord = '';
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        index += 2;
+        mode = 'code';
+        templateStack.push(1);
+        lastSig = '{';
+        lastWord = '';
+        continue;
+      }
+      if (ch === '\n') line += 1;
+      index += 1;
+      continue;
+    }
+    if (mode === 'code') {
+      if (ch === '/' && next === '/') {
+        mode = 'line';
+        bufferLine = line;
+        buffer = '';
+        index += 2;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        mode = 'block';
+        bufferLine = line;
+        buffer = '';
+        index += 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        if (ch === '`') {
+          index += 1;
+          mode = 'template';
+          lastSig = '`';
+          lastWord = '';
+        } else {
+          skipQuoted(ch);
+          lastSig = ch;
+          lastWord = '';
+        }
+        continue;
+      }
+      if (ch === '/' && canStartRegex()) {
+        skipRegex();
+        lastSig = '/';
+        lastWord = '';
+        continue;
+      }
+      if (templateStack.length) {
+        if (ch === '{') {
+          templateStack[templateStack.length - 1] += 1;
+          index += 1;
+          lastSig = ch;
+          lastWord = '';
+          continue;
+        }
+        if (ch === '}') {
+          templateStack[templateStack.length - 1] -= 1;
+          index += 1;
+          if (templateStack[templateStack.length - 1] === 0) {
+            templateStack.pop();
+            mode = 'template';
+          }
+          lastSig = ch;
+          lastWord = '';
+          continue;
+        }
+      }
+      if (ch === '\n') {
+        line += 1;
+        index += 1;
+        continue;
+      }
+      if (/\s/.test(ch)) {
+        index += 1;
+        continue;
+      }
+      if (isIdentStart(ch)) {
+        const start = index;
+        index += 1;
+        while (index < source.length && isIdentPart(source[index])) index += 1;
+        lastWord = source.slice(start, index);
+        lastSig = source[index - 1];
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        index += 1;
+        while (index < source.length && /[0-9A-Za-z_.]/.test(source[index])) index += 1;
+        lastSig = '0';
+        lastWord = '';
+        continue;
+      }
+      lastSig = ch;
+      lastWord = '';
+      index += 1;
+      continue;
+    }
   }
   if (mode !== 'code') flush();
   return segments;

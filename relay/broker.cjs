@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { assertDelegatedChild } = require('./identity.cjs');
 
 /**
  * Host broker skeleton for the deterministic relay.
@@ -108,10 +109,13 @@ class RelayBroker {
     if (exec?.agent && String(exec.agent.id) !== sessionId) {
       throw new Error('codex_relay_step identity mismatch between execution agent and broker session');
     }
-    if (!state.header) state.header = this.sessionHeader(sessionId);
-    if (!state.header?.parentSession) {
-      throw new Error('codex_relay_step is only available to a delegated child session');
-    }
+    const header = this.sessionHeader(sessionId);
+    assertDelegatedChild({
+      sessionId,
+      header,
+      expectedPreset: this.config.relay?.preset,
+    });
+    state.header = header;
     state.toolCalls += 1;
     state.phase = 'probe-done';
     state.updatedAt = new Date().toISOString();
@@ -160,7 +164,7 @@ class RelayBroker {
       const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(temp, JSON.stringify(state, null, 2) + '\n', 'utf8');
       fs.renameSync(temp, file);
-      const reportFile = path.join(this.stateDir, 'm0-report.json');
+      const reportFile = path.join(this.stateDir, 'relay-report.json');
       const reportTemp = `${reportFile}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(reportTemp, JSON.stringify(this.report(), null, 2) + '\n', 'utf8');
       fs.renameSync(reportTemp, reportFile);

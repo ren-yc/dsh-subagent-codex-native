@@ -30,7 +30,7 @@ test('repository text files are valid UTF-8 without BOM', () => {
   for (const file of walk(root)) {
     const base = path.basename(file);
     const rel = path.relative(root, file);
-    if (!TEXT_SUFFIXES.has(path.extname(file).toLowerCase()) && base !== '.gitattributes' && base !== '.gitignore') continue;
+    if (!TEXT_SUFFIXES.has(path.extname(file).toLowerCase()) && base !== '.editorconfig' && base !== '.gitattributes' && base !== '.gitignore') continue;
     const buffer = fs.readFileSync(file);
     assert.ok(!(buffer[0] === 0xEF && buffer[1] === 0xBB && buffer[2] === 0xBF), `BOM found in ${rel}`);
     assert.doesNotThrow(() => decoder.decode(buffer), `invalid UTF-8 in ${rel}`);

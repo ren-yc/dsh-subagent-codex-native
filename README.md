@@ -48,6 +48,11 @@ After installing, configure the plugin row explicitly, since a config override r
 | `networkAccess` | `true` | Passed explicitly in each `turn/start` sandbox policy |
 | `approvalTimeoutMs` | `20000` | Timeout in milliseconds for one auxiliary approval |
 | `toolPrefix` | `codex_` | Prefix for the six tool names |
+| `relay.enabled` | `false` | Enable the experimental local relay route (`codex-native-relay` adapter and `codex-native-relay` preset); currently runs a bounded relay probe and does not yet run Codex worker turns through the relay |
+| `relay.waitSliceMs` | `2000` | Relay polling slice in milliseconds reserved for worker turns |
+| `relay.stateDir` | unset | Optional absolute directory for relay state snapshots |
+
+When `relay.enabled` is `true`, the host registers the `codex-native-relay` `LlmAdapter` (`codex-relay-v1` model) and the `codex-native-relay` agent preset. The preset exposes only `codex_relay_step` and binds only delegated subagent sessions (`origin: subagent`, depth >= 1, matching preset). The relay is disabled by default and is still in prototype stage; the six `codex_native_*` tools above remain the supported interface.
 
 ## Tools
 

@@ -34,6 +34,16 @@ test('forbidden-refs detects plan paths, batches, sections and attribution forms
   assert.ok(scanner.scanCommitMessage('feat: update PLAN-1').length > 0);
   assert.ok(scanner.scanCommitMessage('feat: update 第 3 批').length > 0);
   assert.ok(scanner.scanCommitMessage('feat: see §4.2').length > 0);
+  assert.ok(scanner.scanSource('README.md', 'See §4.2 for the external plan.\n').length > 0);
   assert.ok(scanner.scanCommitMessage(`复核 ${sampleCode}`).length > 0);
   assert.equal(scanner.scanCommitMessage('复核 3 处问题').length, 0);
+});
+
+test('forbidden-refs is not confused by regex literals, char classes or templates', () => {
+  assert.equal(scanner.scanSource('x.cjs', `const quote = /"/;\n// see ${sampleCode}\n`).length, 1);
+  assert.equal(scanner.scanSource('x.cjs', `const cls = /[\\/"]/g;\n// see ${sampleCode}\n`).length, 1);
+  assert.equal(scanner.scanSource('x.cjs', `const s = "${sampleCode}"; // ${sampleCode}\n`).length, 1);
+  assert.equal(scanner.scanSource('x.cjs', `const url = "https://example.invalid/${sampleCode}";\n`).length, 0);
+  assert.equal(scanner.scanSource('x.cjs', `return /${sampleCode}/.test(x);\n`).length, 0);
+  assert.equal(scanner.scanSource('x.cjs', `const t = \`code ${sampleCode} \${"${sampleCode}"}\`; // ${sampleCode}\n`).length, 1);
 });

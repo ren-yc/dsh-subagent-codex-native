@@ -17,7 +17,13 @@ function nonEmptyString(value) {
 }
 
 function normalizeRelayConfig(rawConfig) {
-  const raw = rawConfig && typeof rawConfig === 'object' ? rawConfig : {};
+  if (rawConfig !== undefined && (rawConfig === null || typeof rawConfig !== 'object' || Array.isArray(rawConfig))) {
+    throw new Error('config.relay must be an object');
+  }
+  const raw = rawConfig || {};
+  if (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') {
+    throw new Error('config.relay.enabled must be a boolean');
+  }
   const enabled = raw.enabled === true;
   const provider = raw.provider === undefined ? PROVIDER : raw.provider;
   const model = raw.model === undefined ? MODEL : raw.model;
@@ -86,27 +92,36 @@ function applyRelayHost(ctx, config) {
     broker,
     provider: relay.provider,
     model: relay.model,
+    preset: relay.preset,
     logger,
   });
 
-  ctx.inject(['llm', 'agentPresets'], async (child) => {
-    try {
-      const disposeAdapter = child.llm.registerAdapter([relay.provider], adapter);
-      child.effect(() => () => {
-        try { disposeAdapter(); } catch {}
-      }, 'codex-native-relay.adapter');
-
-      const definition = relayPresetDefinition(relay);
-      const disposePreset = await child.agentPresets.register(definition);
-      broker.notePreset({ registered: true, error: undefined });
-      child.effect(() => () => disposePreset(), 'codex-native-relay.preset');
-      logger?.info?.(`codex-native-relay: adapter ${relay.provider}/${relay.model} and preset ${relay.preset} registered`);
-    } catch (err) {
-      const message = String(err?.message || err);
-      broker.notePreset({ registered: false, error: message });
-      logger?.warn?.(`codex-native-relay: host setup failed: ${message}`);
-      throw err;
-    }
+  ctx.inject(['llm', 'agentPresets'], (child) => {
+    child.effect(async () => {
+      let disposeAdapter;
+      let disposePreset;
+      try {
+        disposeAdapter = child.llm.registerAdapter([relay.provider], adapter);
+        disposePreset = await child.agentPresets.register(relayPresetDefinition(relay));
+        broker.notePreset({ registered: true, error: undefined });
+        logger?.info?.(`codex-native-relay: adapter ${relay.provider}/${relay.model} and preset ${relay.preset} registered`);
+      } catch (err) {
+        const message = String(err?.message || err);
+        broker.notePreset({ registered: false, error: message });
+        logger?.warn?.(`codex-native-relay: host setup failed: ${message}`);
+        if (disposePreset) {
+          try { await disposePreset(); } catch {}
+        }
+        try { disposeAdapter?.(); } catch {}
+        throw err;
+      }
+      return async () => {
+        if (disposePreset) {
+          try { await disposePreset(); } catch {}
+        }
+        try { disposeAdapter?.(); } catch {}
+      };
+    }, 'codex-native-relay.host');
   });
 }
 

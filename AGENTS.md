@@ -23,7 +23,7 @@ git ls-files --others --exclude-standard
 
 # 安装本地 Git 钩子（克隆后执行一次）
 powershell -ExecutionPolicy Bypass -File scripts/install-hooks.ps1
-bash scripts/install-hooks.sh
+node scripts/install-hooks.cjs
 ```
 
 ## AI 协作规范

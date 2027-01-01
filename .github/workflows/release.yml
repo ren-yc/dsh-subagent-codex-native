@@ -152,6 +152,11 @@ jobs:
           VERSION: ${{ needs.guard.outputs.version }}
         run: |
           set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          npm pack --pack-destination "$SMOKE_DIR" >/dev/null
+          mkdir "$SMOKE_DIR/unpacked"
+          tar -xzf "$SMOKE_DIR/dsh-subagent-codex-native-${VERSION}.tgz" -C "$SMOKE_DIR/unpacked"
+          (cd "$SMOKE_DIR/unpacked/package" && node scripts/test.cjs)
           if npm view "dsh-subagent-codex-native@${VERSION}" version >/dev/null 2>&1; then
             echo "::notice::dsh-subagent-codex-native@${VERSION} is already published; skipping."
             exit 0
