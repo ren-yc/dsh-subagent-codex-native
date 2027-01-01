@@ -112,7 +112,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node scripts/test.cjs --npm "$(npm root -g)/npm/bin/npm-cli.js"
+          node scripts/test.cjs --npm "$(node .github/scripts/find-npm-cli.cjs)"
 
   publish:
     name: Publish to npm
