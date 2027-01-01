@@ -55,7 +55,7 @@ test('stdio lifecycle: exact prompt, explicit turn sandbox, continuation, early 
     noInjectedFields(m.params);
     assert.deepEqual(m.params.sandboxPolicy.writableRoots, [h.cwd]);
     assert.equal(m.params.sandboxPolicy.networkAccess, true);
-    assert.equal(m.params.approvalPolicy.granular.sandbox_approval, true);
+    assert.equal(m.params.approvalPolicy, 'on-request');
   }
   assert.equal(turns[0].params.input[0].text, JSON.stringify({ mode: 'output' }));
   for (const m of h.transcript().filter(m => m.method)) noInjectedFields(m.params);
@@ -117,6 +117,7 @@ test('app-server crash resumes the persisted thread in the next process generati
   assert.equal(resumes.length, 1);
   assert.equal(resumes[0].params.threadId, first.thread_id);
   assert.equal(resumes[0].params.excludeTurns, true);
+  for (const m of h.transcript().filter(m => ['thread/start', 'thread/resume', 'turn/start'].includes(m.method))) assert.equal(m.params.approvalPolicy, 'on-request');
 });
 
 test('fresh controller resumes across plugin restart, recovers cwd and hydrates results', async t => {
@@ -316,19 +317,17 @@ test('public cancellation after starting its own turn interrupts exactly that tu
   assert.equal(interrupts[0].params.turnId, status.turn_id);
 });
 
-test('real stdio approval requests return plain deterministic decisions', async t => {
+test('real stdio approvals fail closed without auxiliary services', async t => {
   const h = harness(t);
-  for (const [params, expected] of [
-    [{ command: 'npm test' }, 'accept'], [{ command: 'npm install' }, 'decline'],
-    [{ command: 'yarn\nbuild' }, 'decline'],
-    [{ command: 'npm\r\ntest' }, 'decline'],
-    [{ commandActions: [{ command: 'Get-Content\rhello.txt' }] }, 'decline'],
-    [{ command: 'pwsh -Command "git status\nnpm install"', commandActions: [{ command: 'git status' }] }, 'decline'],
-    [{ command: "Write-Output 'a''b'" }, 'decline'],
-    [{ additionalPermissions: { network: { enabled: true } } }, 'decline'],
+  for (const [method, params, expected] of [
+    ['item/commandExecution/requestApproval', { command: 'npm test' }, { decision: 'decline' }],
+    ['item/fileChange/requestApproval', { fileChanges: { 'hello.txt': { kind: 'update', diff: '+new' } } }, { decision: 'decline' }],
+    ['execCommandApproval', { command: 'npm test' }, { decision: { denied: { rejection: 'Denied by policy' } } }],
+    ['applyPatchApproval', { fileChanges: { 'hello.txt': { kind: 'update' } } }, { decision: { denied: { rejection: 'Denied by policy' } } }],
   ]) {
-    const result = await start(h, { mode: 'approval', params });
-    assert.equal(result.latest_message, 'approval response: ' + JSON.stringify({ decision: expected }));
+    const result = await start(h, { mode: 'approval', method, params });
+    assert.equal(result.latest_message, 'approval response: ' + JSON.stringify(expected));
+    assert.equal(result.approval_mode, 'dsh-auxiliary-unavailable');
   }
 });
 

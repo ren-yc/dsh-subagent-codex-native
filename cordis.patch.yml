@@ -1,7 +1,7 @@
 # Portable bundle layer. Configuration overrides replace the complete config.
 # The default working directory is the Host process cwd; specify workspaceRoots
 # in your overlay when the Host cwd differs from your intended project.
-# No auxiliary-model slot row here: this layer also loads on DSH 0.3.
+# No auxiliary-model slot row is needed: AuxiliaryModel.bindSlot registers it at runtime.
 - insert:
     - id: dsh-subagent-codex-native
       name: dsh-subagent-codex-native

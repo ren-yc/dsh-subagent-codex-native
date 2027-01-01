@@ -12,15 +12,15 @@ DSH Host plugin providing resumable, interactive native coding subagents through
 
 - Node.js >=22
 - Independent official Codex CLI >=0.179.0 (on Windows, prefer an absolute `codex.exe` path)
-- DSH `>=0.3.0-rc.5 <0.5.0-0`
+- DSH `>=0.4.0-rc.1 <0.5.0-0`
 
 ## Highlights
 
 - Resumable threads: keep `thread_id` to continue a Codex thread across calls and restarts.
 - Six tools covering run, wait, steer, interrupt, question responses, and status.
-- Approval adapts to the host: on DSH 0.3 or without auxiliary services, a deterministic allowlist makes zero LLM approval calls and defaults to deny; on DSH 0.4 with active `auxiliaryModel` and `llm`, on-request auxiliary review applies and fails closed.
+- Approval uses only DSH 0.4 auxiliary-model review with Codex `on-request`; unavailable or failed reviews explicitly deny approval, with local path and credential guards and hard denials still enforced.
 - Codex keeps its own native instructions, tools, login, and configuration; tasks only receive the prompt and do not share DSH conversation context.
-- No listening ports, no proxy or model API traffic, no history replay or rewrite.
+- No listening ports or history replay or rewrite. The deterministic relay adapter makes no model API calls; the separate auxiliary approval reviewer can call its configured model.
 
 ## Installation
 
@@ -37,6 +37,10 @@ After installing, configure the plugin row explicitly, since a config override r
     sandbox: workspace-write
     networkAccess: true
 ```
+
+## DSH 0.4 migration
+
+Upgrade DSH to `>=0.4.0-rc.1 <0.5.0-0`, activate `auxiliaryModel` and `llm`, and configure usable auxiliary model routing for the `codex-bridge-approval` slot. Verify that `codex_status` reports `approval_mode: dsh-auxiliary-review` before relying on approvals. Actions previously allowed by the local allowlist now require auxiliary review whenever Codex requests approval. DSH 0.3 users must stay on an older compatible plugin release.
 
 ## Configuration
 
@@ -56,6 +60,14 @@ After installing, configure the plugin row explicitly, since a config override r
 | `relay.maxDepth` | `1` | Delegation depth limit passed to the `spawn` provider for relay `subagent_codex` |
 | `relay.uncertainBudgetMs` | `90000` | Maximum time to keep reconciling an unconfirmed Codex submission before failing that turn with a clear message (never blindly resending) |
 | `relay.stateDir` | unset | Optional absolute host-owned directory for atomic relay snapshots, outside all configured worker workspaces and the worker's temporary writable areas. Links, hard-linked state files, and replaced directories or files are rejected. Session-only persistence is supported when the child has a verifiable public persistence backend |
+
+### Auxiliary approval
+
+Both direct tools and relay mode require active DSH 0.4 `auxiliaryModel` and `llm` services with usable auxiliary model routing. The plugin registers the `codex-bridge-approval` slot at runtime through `AuxiliaryModel.bindSlot`, with `auxiliary` as the default model selection; no separate slot row is needed in `cordis.patch.yml`. Auxiliary reviews can call the selected model. Shared local path and credential guards, sandbox limits, and hard denials continue to apply and cannot be overridden by auxiliary approval.
+
+The public `approval_mode` is `dsh-auxiliary-review` while the reviewer is ready and usable, or `dsh-auxiliary-unavailable` when services are missing, inactive, broken or removed. Unavailable approval requests are explicitly denied; there is no deterministic or granular approval fallback.
+
+Service removal or replacement invalidates the old reviewer and pending approvals. An unavailable or broken reviewer stays unavailable until reactive service reinitialization or a plugin reload creates a fresh usable reviewer. Failed or rejected approvals are never automatically retried.
 
 ### Native relay subagent mode (`relay.enabled: true`)
 
@@ -82,7 +94,7 @@ In this mode `subagent_codex` is a **continuable DSH local subagent** (`spawn` p
 - With `relay.enabled: true` the six direct tools are hidden by default; set `directTools: 'always'` or `relay.exposeDirectTools: true` to expose them alongside the relay.
 - Scope of the first relay version: text prompts and lead-to-child messaging. Reverse Codex-to-DSH collaboration tools, Team/workflow integration, structured output, multimodal inputs, model switching per child, and Codex internal transcript display are intentionally not included.
 
-When `relay.enabled` is `false` (default), nothing changes: `subagent_codex` is not mounted by this plugin and the six direct tools behave as documented below.
+When `relay.enabled` is `false` (default), this plugin does not mount `subagent_codex`. The six direct tools work as documented below and require the same auxiliary approval setup.
 
 ## Tools
 
@@ -93,7 +105,7 @@ When `relay.enabled` is `false` (default), nothing changes: `subagent_codex` is 
 | `codex_steer` | Add instructions to a running turn without interrupting it |
 | `codex_interrupt` | Interrupt the current turn while keeping the thread |
 | `codex_respond` | Answer a pending request by `request_id`, with answers keyed by question id |
-| `codex_status` | Inspect thread status, latest output, pending questions, and approval mode |
+| `codex_status` | Inspect thread status, latest output, pending questions, and `approval_mode`: `dsh-auxiliary-review` (reviewer ready) or `dsh-auxiliary-unavailable` (approval requests denied) |
 
 `codex_run` waits up to 45 seconds (`wait_seconds`) and returns a status snapshot. On `inProgress`, follow up with `codex_wait`, `codex_steer`, or `codex_interrupt`; on `waitingForInput`, answer all questions by id via `codex_respond` (option questions require the exact option label unless `isOther` is true; secret answers are never echoed).
 
@@ -108,3 +120,5 @@ node scripts/test.cjs --npm 'C:\absolute\node_modules\npm\bin\npm-cli.js'
 ```
 
 `npm test` is an alias. `--dsh` is repeatable and points to an installed `@deepseek-ai/dsh` package directory; `--npm` runs an offline package-file check. Tests run in an isolated temporary copy with a fake API key, no network or listening ports, and no real Codex CLI or account.
+
+Engine-range acceptance checks and source comparisons do not prove actual runtime integration. DSH `0.4.0-rc.1` is not locally available, so integration with that actual runtime remains outstanding validation before publishing; the declared range remains `>=0.4.0-rc.1 <0.5.0-0`. Installed-package checks apply only to the version supplied with `--dsh`.

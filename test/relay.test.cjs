@@ -145,13 +145,13 @@ function makeMockDeps({ completionDelayMs = 60 } = {}) {
     respond() {}
     isThreadLoaded() { return true; }
     interruptExpectedTurn(tid) { this.calls.interrupt += 1; this.running = false; return Promise.resolve({ interrupted: true }); }
-    effectiveApprovalPolicy() { return { granular: { sandbox_approval: true } }; }
+    effectiveApprovalPolicy() { return 'on-request'; }
     sandboxPolicyObject(cwd) { return { type: 'workspaceWrite', writableRoots: [cwd] }; }
     hasAuxApproval() { return false; }
-    hasAuxMode() { return false; }
     auxState = 'none';
     setAuxReviewer() {}
     setAuxBroken() {}
+    clearAuxReviewer() {}
     async startThread({ cwd }) {
       this.calls.startThread += 1;
       const tid = `mock-thread-${this.calls.startThread}`;

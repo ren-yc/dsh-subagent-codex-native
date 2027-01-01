@@ -8,7 +8,7 @@ const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const sourcePath = path.resolve(__dirname, '../index.cjs');
 const source = fs.readFileSync(sourcePath, 'utf8');
-const names = ['AppServerClient', 'Controller', 'validateConfig', 'evaluateDeterministicCommandApproval', 'deterministicPathCheck', 'createAuxiliaryReviewer', 'collectTextFromStream', 'parseReviewVerdict', 'hasAdditionalPermissions'];
+const names = ['AppServerClient', 'Controller', 'validateConfig', 'commandViolatesLocalPathGuard', 'deterministicPathCheck', 'createAuxiliaryReviewer', 'collectTextFromStream', 'parseReviewVerdict', 'hasAdditionalPermissions'];
 // Test-only access in memory; the shipped module and its exports stay unchanged.
 const sandbox = { require: createRequire(sourcePath), module: { exports: {} }, exports: {}, process, Buffer, URL, setTimeout, clearTimeout, setInterval, clearInterval, AbortController };
 vm.runInNewContext(source + '\nmodule.exports.__test = {' + names.join(',') + '};', sandbox, { filename: sourcePath });
@@ -33,15 +33,35 @@ function fixture() {
 }
 function context(services = {}) {
   const tools = new Map(), logs = [], cleanups = [], injections = [];
+  let disposed = false;
+  const cleanup = list => { for (const fn of list.splice(0).reverse()) fn(); };
   const ctx = {
     tools: { register(tool) { assert.ok(!tools.has(tool.name)); tools.set(tool.name, tool); return () => tools.delete(tool.name); } },
     logger: { info: (...args) => logs.push(args.join(' ')), warn: (...args) => logs.push(args.join(' ')) },
     get: key => services[key],
+    provide(key, service) { services[key] = service; activate(); },
+    on() { return () => {}; },
     effect(fn) { const cleanup = fn(); if (cleanup) cleanups.push(cleanup); },
-    inject(keys, fn) { injections.push({ keys, fn, active: false }); activate(); },
+    inject(keys, fn) { injections.push({ keys, fn, values: null, cleanups: [] }); activate(); },
   };
-  function activate() { for (const i of injections) if (!i.active && i.keys.every(k => services[k])) { i.active = true; i.fn(ctx); } }
-  return { ctx, tools, logs, activate(more = {}) { Object.assign(services, more); activate(); }, dispose() { for (const fn of cleanups.reverse()) fn(); } };
+  function activate() {
+    if (disposed) return;
+    for (const i of injections) {
+      const values = i.keys.map(k => services[k]);
+      if (i.values && i.values.every((value, n) => value === values[n])) continue;
+      cleanup(i.cleanups);
+      i.values = null;
+      if (!values.every(Boolean)) continue;
+      i.values = values;
+      const child = { ...ctx, effect(fn) { const dispose = fn(); if (dispose) i.cleanups.push(dispose); } };
+      const dispose = i.fn(child);
+      if (typeof dispose === 'function') i.cleanups.push(dispose);
+    }
+  }
+  return { ctx, tools, logs, activate(more = {}) { Object.assign(services, more); activate(); },
+    remove(key) { delete services[key]; activate(); },
+    dispose() { disposed = true; for (const i of injections) cleanup(i.cleanups); cleanup(cleanups); },
+  };
 }
 function auxiliary(options = {}) {
   const calls = [], binds = [], routes = [];
@@ -49,9 +69,12 @@ function auxiliary(options = {}) {
     static bindSlot(ctx, definition, origin) {
       binds.push({ definition: plain(definition), origin });
       if (options.bindError) throw new Error('synthetic bind failure');
+      if (options.invalidSlot) return {};
       return { async resolve(primaryRoute) {
         routes.push(plain(primaryRoute || null));
+        if (options.beforeResolve) await options.beforeResolve();
         if (options.resolveError) throw new Error('synthetic slot resolution failure');
+        if (options.invalidSelection) return {};
         const selected = options.model || definition.defaultModel;
         return { route: selected === 'primary' ? primaryRoute : typeof selected === 'object' ? selected : { provider: 'fake', model: 'auxiliary' }, configure: () => {} };
       } };
@@ -60,7 +83,9 @@ function auxiliary(options = {}) {
   const llm = { async prepareCall(route) {
     const call = { route: plain(route) };
     calls.push(call);
+    if (options.beforePrepare) await options.beforePrepare();
     if (options.prepareError) throw new Error('synthetic prepare failure');
+    if (options.invalidPrepared) return {};
     return { config: {}, async *stream(opts) {
       call.options = opts;
       call.streamStarted = true;
@@ -74,7 +99,8 @@ function auxiliary(options = {}) {
       } finally { call.streamFinished = true; }
     } };
   } };
-  return { services: { auxiliaryModel: new Auxiliary(), llm }, calls, binds, routes };
+  if (options.missingPrepare) delete llm.prepareCall;
+  return { services: { auxiliaryModel: options.invalidService ? {} : new Auxiliary(), llm }, calls, binds, routes };
 }
 function harness(t, { aux, config: overrides = {} } = {}) {
   const f = fixture();
@@ -83,9 +109,10 @@ function harness(t, { aux, config: overrides = {} } = {}) {
   const config = internal.validateConfig({ workspaceRoots: [f.cwd], launcher: process.execPath, launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')], ...overrides });
   const client = new internal.AppServerClient({ launcher: process.execPath, prefixArgs: config.launcherPrefixArgs, fixedVersion: '0.179.0', defaultCwd: f.cwd, extraArgs: config.extraArgs });
   const controller = new internal.Controller({ config, client });
-  if (aux) { const c = context(aux.services); const r = internal.createAuxiliaryReviewer(c.ctx, config, e => c.logs.push(JSON.stringify(e))); r.init() ? controller.setAuxReviewer(r) : controller.setAuxBroken(r, r.initError); t.after(() => r.dispose()); }
+  let auxContext, auxReviewer;
+  if (aux) { auxContext = context(aux.services); auxReviewer = internal.createAuxiliaryReviewer(auxContext.ctx, config, e => auxContext.logs.push(JSON.stringify(e))); auxReviewer.init() ? controller.setAuxReviewer(auxReviewer) : controller.setAuxBroken(auxReviewer, auxReviewer.initError); t.after(() => auxReviewer.dispose()); }
   t.after(() => { controller.dispose(); client.dispose(); process.env.CODEX_HOME = old; });
-  return { ...f, config, client, controller,
+  return { ...f, config, client, controller, auxContext, auxReviewer,
     transcript() { const p = path.join(f.codexHome, 'rpc.jsonl'); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []; },
     control(value) { fs.writeFileSync(path.join(f.codexHome, 'control.json'), JSON.stringify(value)); },
   };

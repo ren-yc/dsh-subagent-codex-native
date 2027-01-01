@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Native Codex subagent",
-    "description": "Delegate coding tasks to an independent local Codex CLI >=0.179.0 using codex_run, codex_wait, codex_steer, codex_interrupt, codex_respond and codex_status. Threads can resume across restarts. Network access defaults to enabled; workspace and sandbox settings bound execution. DSH 0.4 with active auxiliaryModel and llm services makes separate auxiliary-model approval calls; without those services a deterministic allowlist applies. Codex uses its own login and configuration during normal use. Disabling the plugin stops its child process and removes its tools. See README for configuration and temporary --patch loading."
+    "description": "Delegate coding tasks to an independent local Codex CLI >=0.179.0 using codex_run, codex_wait, codex_steer, codex_interrupt, codex_respond and codex_status. Threads can resume across restarts. Network access defaults to enabled; workspace and sandbox settings bound execution. Approval uses only DSH 0.4 on-request auxiliary-model review with active auxiliaryModel and llm services and usable model routing; reviews can make separate model calls. Missing, inactive, broken or removed services make approval unavailable and requests are explicitly denied without fallback. Local path and credential guards and hard denials still apply. Codex uses its own login and configuration during normal use. Disabling the plugin stops its child process and removes its tools. See README for configuration and temporary --patch loading."
   }
 }

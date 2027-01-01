@@ -13,6 +13,16 @@ All notable changes to this project are documented in this file.
 - Plain Enter (queued `next-turn` input) typed into a relay child's Web UI session now interrupts the polling slice and yields the current DSH turn so the message is steered into the running Codex worker without waiting for it to finish.
 - Durable thread binding and message dedup via both atomic `stateDir` snapshots and ignorable Session plugin records (`plugin:dsh-subagent-codex-native/relay-state`), with conflict detection that fails closed instead of starting a replacement thread.
 
+### Changed
+
+- **Breaking:** Require DSH `>=0.4.0-rc.1 <0.5.0-0`. Upgrade DSH, activate `auxiliaryModel` and `llm`, configure usable routing for the runtime-registered `codex-bridge-approval` slot, and verify `dsh-auxiliary-review` through `codex_status`. DSH 0.3 users must stay on an older compatible plugin release. Actual DSH `0.4.0-rc.1` runtime integration remains outstanding validation before publishing; range acceptance checks and source comparisons do not establish runtime compatibility.
+- **Breaking:** Direct tools and relay mode use only Codex `on-request` auxiliary-model approval. Requests fail closed when review is unavailable or fails; shared local path and credential guards, sandbox limits, and hard denials remain enforced. Previously locally allowlisted actions now require auxiliary review whenever Codex asks for approval. Auxiliary reviews can make model calls even though the relay adapter is deterministic.
+- Approval status is `dsh-auxiliary-review` for a ready, usable reviewer and `dsh-auxiliary-unavailable` for missing, inactive, broken or removed auxiliary services. Service removal or replacement invalidates the old reviewer and pending approvals; availability returns only after reactive service reinitialization or plugin reload creates a usable reviewer. Failed or rejected approvals are not automatically retried.
+
+### Removed
+
+- **Breaking:** DSH 0.3 adaptation and the deterministic/granular approval fallback. Missing or broken auxiliary services explicitly deny approval instead of using a local allowlist.
+
 ### Fixed
 
 - Relay questions now receive an explicit automatic empty response after live request, turn and process checks, without fabricating option choices or human answers. Automatic and manual question replies await stdio write completion and recheck lifecycle state before removing the request. Cancelled or timed-out replies retain their duplicate-answer guard until the queued write settles; late successful writes cannot be answered again or duplicated by terminal cleanup. Delivery failures terminate the relay step instead of leaving the child polling for input; manual `codex_respond` retains its answer validation.

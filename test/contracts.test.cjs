@@ -15,6 +15,8 @@ test('minimal package exports, bundle and metadata resources are self-contained'
   assert.equal(plugin.name, 'subagent-codex-native');
   assert.deepEqual(Object.keys(plugin).sort(), ['apply', 'default', 'inject', 'name']);
   assert.equal(manifest.main, './index.cjs');
+  assert.equal(manifest.engines.dsh, '>=0.4.0-rc.1 <0.5.0-0');
+  assert.deepEqual(plugin.inject, ['tools']);
   assert.equal(manifest.exports['.'], './index.cjs');
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml');
   assert.equal(manifest.exports['./codex-native.patch.yml'], undefined);
@@ -60,6 +62,13 @@ for (const install of installs) {
   const anchor = createRequire(path.join(install, 'package.json'));
   const version = JSON.parse(fs.readFileSync(path.join(install, 'package.json'), 'utf8')).version;
   const load = name => import(pathToFileURL(anchor.resolve(name)).href);
+  test('DSH ' + version + ': plugin compatibility accepts only supported 0.4 releases', async () => {
+    const boot = await load('@deepseek-ai/dsh-app-boot');
+    assert.equal(boot.evaluatePluginCompatibility(manifest, {}, version), undefined);
+    // Range semantics only: these values do not claim a real runtime run.
+    for (const v of ['0.4.0-rc.1', '0.4.0-rc.2', '0.4.0', '0.4.1', '0.4.99']) assert.equal(boot.evaluatePluginCompatibility(manifest, {}, v), undefined);
+    for (const v of ['0.3.0-rc.5', '0.3.0', '0.3.99', '0.4.0-alpha.1', '0.4.0-rc.0', '0.4.0-0', '0.5.0-alpha.1', '0.5.0', '0.5.1']) assert.ok(boot.evaluatePluginCompatibility(manifest, {}, v));
+  });
   test('DSH ' + version + ': relay polling schema registers and validates optional polls', async t => {
     const [cordis, toolApi] = await Promise.all([load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-tools')]);
     const toolsPlugin = require('../relay/tools.cjs');
@@ -90,14 +99,10 @@ for (const install of installs) {
     }
   });
   test('DSH ' + version + ': real JSON Schema subset, registry, Loader and YAML patch', async t => {
-    const [cordis, toolApi, pipeline, loaderModule, include, boot] = await Promise.all([
+    const [cordis, toolApi, pipeline, loaderModule, include] = await Promise.all([
       load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-tools'), load('@deepseek-ai/dsh-tools/pipeline'),
-      load('@deepseek-ai/cordis-plugin-loader'), load('@deepseek-ai/cordis-plugin-include'), load('@deepseek-ai/dsh-app-boot'),
+      load('@deepseek-ai/cordis-plugin-loader'), load('@deepseek-ai/cordis-plugin-include'),
     ]);
-    assert.equal(boot.evaluatePluginCompatibility(manifest, {}, version), undefined);
-    // Range semantics only: these values do not claim a real 0.4 runtime run.
-    for (const v of ['0.3.0-rc.5', '0.3.0', '0.4.0', '0.4.1']) assert.equal(boot.evaluatePluginCompatibility(manifest, {}, v), undefined);
-    for (const v of ['0.2.2-rc.5', '0.5.0-alpha.1', '0.5.0']) assert.ok(boot.evaluatePluginCompatibility(manifest, {}, v));
     const f = fixture();
     const ctx = new cordis.Context();
     t.after(async () => ctx.fiber.dispose());
@@ -135,6 +140,6 @@ for (const install of installs) {
     assert.ok(toolApi.validateJsonSchemaValue(run.parameters, { prompt: 'x', unknown: true }).length > 0);
     for (const schema of [{ type: 'object', patternProperties: {} }, { type: 'object', additionalProperties: { type: 'string' } }, { type: ['string', 'null'] }]) assert.throws(() => toolApi.assertSupportedJsonSchema(schema));
     const status = defs.find(d => d.name === 'codex_status');
-    assert.equal((await status.execute({})).approval_mode, 'local-deterministic-sandbox');
+    assert.equal((await status.execute({})).approval_mode, 'dsh-auxiliary-unavailable');
   });
 }

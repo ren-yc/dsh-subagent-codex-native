@@ -161,6 +161,7 @@ test('broker drives a real stdio app-server child thread to completion and repea
     .trim().split('\n').map((line) => JSON.parse(line));
   assert.equal(transcript.filter((m) => m.method === 'thread/start').length, 1, 'only one Codex thread is ever created');
   assert.ok(transcript.filter((m) => m.method === 'thread/resume').length >= 1, 'restart resumed the existing thread');
+  for (const m of transcript.filter((m) => ['thread/start', 'thread/resume', 'turn/start'].includes(m.method))) assert.equal(m.params.approvalPolicy, 'on-request');
   for (const m of transcript.filter((m) => m.method === 'turn/start')) {
     assert.equal(m.params.sandboxPolicy.type, 'workspaceWrite');
     assert.deepEqual(m.params.sandboxPolicy.writableRoots, [f.cwd]);
@@ -1403,4 +1404,25 @@ test('a confirmed bound Stop remains aborted after cold recovery without new inp
   assert.equal(result.status, 'aborted');
   assert.equal(result.threadId, running.threadId);
   assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 1);
+});
+
+
+test('real stdio relay workers deny command and file approvals without auxiliary services', async t => {
+  const f = fixture();
+  withCodexHome(t, f);
+  const id = 'relay-auxiliary-free';
+  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+  t.after(() => broker.dispose());
+  const messages = [];
+  for (const method of ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'execCommandApproval', 'applyPatchApproval']) {
+    messages.push(userMsg('approval-' + messages.length, JSON.stringify({ mode: 'approval', method, params: { command: 'npm test', fileChanges: { 'hello.txt': { kind: 'update' } } } })));
+    const result = await driveUntilSettled(broker, id, messages);
+    const expected = method.startsWith('item/') ? { decision: 'decline' } : { decision: { denied: { rejection: 'Denied by policy' } } };
+    assert.equal(result.status, 'completed');
+    assert.equal(result.text, 'approval response: ' + JSON.stringify(expected));
+    assert.equal(broker.ensureRuntime(id).controller.auxModeLabel(), 'dsh-auxiliary-unavailable');
+  }
+  const transcript = readTranscript(f);
+  for (const m of transcript.filter(m => ['thread/start', 'thread/resume', 'turn/start'].includes(m.method))) assert.equal(m.params.approvalPolicy, 'on-request');
+  assert.equal(transcript.filter(m => m.result && String(m.id).startsWith('server:')).length, 4);
 });

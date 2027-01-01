@@ -12,15 +12,15 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 
 - Node.js >=22
 - 独立官方 Codex CLI >=0.179.0（Windows 推荐指定 `codex.exe` 的绝对路径）
-- DSH `>=0.3.0-rc.5 <0.5.0-0`
+- DSH `>=0.4.0-rc.1 <0.5.0-0`
 
 ## 亮点
 
 - 可续跑线程：保存 `thread_id`，可在多次调用及重启后继续同一 Codex 线程。
 - 六个工具覆盖启动、等待、追加指令、中断、回答提问与状态查询。
-- 审批随宿主环境适配：DSH 0.3 或未提供辅助服务时使用确定性白名单，零 LLM 审批调用、默认拒绝；DSH 0.4 且 `auxiliaryModel` 与 `llm` 服务激活时采用 on-request 辅助审批，异常时 fail-closed。
+- 审批仅采用 DSH 0.4 辅助模型审查与 Codex `on-request` 策略；审批不可用或失败时明确拒绝，本地路径与凭据防护及硬性拒绝规则继续生效。
 - Codex 保持自身原生指令、工具、登录与配置；任务只收到传入的 prompt，不共享 DSH 对话上下文。
-- 不监听端口，不代理或转换模型 API 流量，不回放或改写历史。
+- 不监听端口，不回放或改写历史。确定性的 relay 适配器不调用模型 API；独立的辅助审批审查器可能调用其配置的模型。
 
 ## 安装
 
@@ -37,6 +37,10 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
     sandbox: workspace-write
     networkAccess: true
 ```
+
+## DSH 0.4 迁移
+
+将 DSH 升级至 `>=0.4.0-rc.1 <0.5.0-0`，激活 `auxiliaryModel` 与 `llm` 服务，并为 `codex-bridge-approval` 槽位配置可用的辅助模型路由。依赖审批前，先通过 `codex_status` 确认 `approval_mode` 为 `dsh-auxiliary-review`。此前由本地白名单放行的操作，在 Codex 请求审批时也必须经过辅助模型审查。仍使用 DSH 0.3 的用户须停留在较早的兼容插件版本。
 
 ## 配置
 
@@ -56,6 +60,14 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 | `relay.maxDepth` | `1` | 传给 `spawn` provider 的 relay `subagent_codex` 委派深度上限 |
 | `relay.uncertainBudgetMs` | `90000` | 未确认的 Codex 提交持续对账的最长毫秒数；超时后明确失败该轮且绝不盲目重发 |
 | `relay.stateDir` | 未设置 | 可选的宿主可信绝对目录，用于原子状态快照；必须与全部配置工作区及 worker 实际临时可写域隔离。拒绝链接、硬链接状态文件以及被替换的目录或文件。child 具有可验证的公开持久化 backend 时也支持只使用 Session 持久化 |
+
+### 辅助审批
+
+直接工具与 relay 模式均要求 DSH 0.4 的 `auxiliaryModel` 与 `llm` 服务已激活，且辅助模型路由可用。插件在运行时通过 `AuxiliaryModel.bindSlot` 注册 `codex-bridge-approval` 槽位，默认模型选择为 `auxiliary`，因此无需在 `cordis.patch.yml` 中另加槽位行。辅助审批可能调用选定的模型。共享的本地路径与凭据防护、沙箱限制及硬性拒绝规则继续生效，辅助审批不能绕过这些限制。
+
+审查器就绪且可用时，公开的 `approval_mode` 为 `dsh-auxiliary-review`；服务缺失、未激活、损坏或被移除时为 `dsh-auxiliary-unavailable`。审批不可用时明确拒绝请求，不再提供确定性或 granular 审批回退。
+
+服务移除或替换会使旧审查器及待处理审批失效。不可用或损坏状态会一直保留，直到 DSH 响应服务变化重新初始化审查器，或重新加载插件，并成功创建新的可用审查器。失败或被拒绝的审批不会自动重试。
 
 ### 原生可续跑子代理模式（`relay.enabled: true`）
 
@@ -82,7 +94,7 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 - `relay.enabled: true` 时默认隐藏六个直接工具；设置 `directTools: 'always'` 或 `relay.exposeDirectTools: true` 可同时暴露。
 - 首版边界：支持文本任务与 lead→child 消息；暂不支持 Codex 反向调用 DSH 协作工具、Team/workflow 集成、structured output、多模态输入、子代理模型切换及 Codex 内部轨迹 UI 展示。
 
-当 `relay.enabled` 为 `false`（默认）时，行为与此前完全一致：本插件不挂载 `subagent_codex`，六个直接工具按下方说明工作。
+当 `relay.enabled` 为 `false`（默认）时，本插件不挂载 `subagent_codex`。六个直接工具按下方说明工作，同样要求完成上述辅助审批配置。
 
 ## 工具
 
@@ -93,7 +105,7 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 | `codex_steer` | 向运行中的 turn 追加指令而不中断 |
 | `codex_interrupt` | 中断当前 turn，保留线程供后续继续 |
 | `codex_respond` | 按 `request_id` 回答待回答请求，答案按问题 id 提供 |
-| `codex_status` | 查询线程状态、最近输出、待回答问题和审批模式 |
+| `codex_status` | 查询线程状态、最近输出、待回答问题及 `approval_mode`：`dsh-auxiliary-review` 表示审查器就绪，`dsh-auxiliary-unavailable` 表示审批请求会被拒绝 |
 
 `codex_run` 默认等待 45 秒（`wait_seconds`）后返回状态快照。返回 `inProgress` 时可继续 `codex_wait`、`codex_steer` 或 `codex_interrupt`；返回 `waitingForInput` 时需通过 `codex_respond` 按 id 提供完整回答（选项题必须使用精确 label，`isOther` 为 true 时除外；secret 回答不会回显）。保存 `thread_id` 可在重启后继续已持久化的线程；持久化由 Codex 自身管理，尚未产生持久化 turn 的线程可能无法恢复。
 
@@ -106,3 +118,5 @@ node scripts/test.cjs --npm 'C:\absolute\node_modules\npm\bin\npm-cli.js'
 ```
 
 `npm test` 是同一脚本的别名。`--dsh` 可重复传入，指向已安装的 `@deepseek-ai/dsh` 包目录；`--npm` 执行离线包文件检查。测试在隔离的临时副本中运行，使用假 API key，不联网、不监听端口，也不运行真实 Codex 或使用账号。
+
+版本范围接受测试与源码比对不能证明真实运行时集成通过。本机尚无 DSH `0.4.0-rc.1` 运行时，使用该真实版本的集成验证仍是发布前待完成的工作；声明的兼容范围保持为 `>=0.4.0-rc.1 <0.5.0-0`。通过 `--dsh` 执行的已安装包检查仅适用于实际传入的版本。
