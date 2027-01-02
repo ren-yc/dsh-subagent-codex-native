@@ -96,6 +96,9 @@ function extractJsComments(source) {
   let labelCandidate = false;
   let pendingFunction;
   let functionBody;
+  let pendingFor = false;
+  let lastOfKeyword = false;
+  let lastWordValue = false;
   const flush = () => {
     if (buffer.trim()) segments.push({ line: bufferLine, text: buffer });
     buffer = '';
@@ -113,7 +116,8 @@ function extractJsComments(source) {
     if (afterCloseParen) return true;
     if (lastSig === '}' || lastSig === ')' || lastSig === ']') return false;
     if (lastWord === 'extends' && currentClassHead()?.stage === 'heritage') return true;
-    return Boolean(lastWord) && ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'new', 'yield', 'await', 'else', 'do'].includes(lastWord);
+    if (lastWord === 'of') return lastOfKeyword;
+    return Boolean(lastWord) && ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'new', 'yield', 'await', 'else', 'do'].includes(lastWord);
   };
   const noteSig = (ch, word = '') => {
     afterCloseParen = false;
@@ -122,6 +126,8 @@ function extractJsComments(source) {
     functionBody = undefined;
     lastSig = ch;
     lastWord = word;
+    lastOfKeyword = false;
+    lastWordValue = false;
     lastTokenLine = line;
   };
   const skipQuoted = (quote) => {
@@ -273,10 +279,15 @@ function extractJsComments(source) {
       }
       if (ch === '(') {
         parenStack.push({
-          control: Boolean(lastWord && ['if', 'while', 'for', 'with', 'switch', 'catch'].includes(lastWord)),
+          control: pendingFor || Boolean(lastWord && ['if', 'while', 'for', 'with', 'switch', 'catch'].includes(lastWord)),
+          forHeader: pendingFor,
+          forSemicolon: false,
+          braces: braceStack.length,
+          brackets: bracketDepth,
           functionBody: pendingFunction,
         });
         pendingFunction = undefined;
+        pendingFor = false;
         noteSig(ch);
         index += 1;
         continue;
@@ -320,26 +331,43 @@ function extractJsComments(source) {
       if (isIdentStart(ch)) {
         const atStatementStart = statementStart;
         const property = lastSig === '.' || lastSig === '?.';
+        const previousSig = lastSig;
+        const previousAfterCloseParen = afterCloseParen;
+        const previousWordValue = lastWordValue;
         const start = index;
         index += 1;
         while (index < source.length && isIdentPart(source[index])) index += 1;
-        lastWord = source.slice(start, index);
+        const word = source.slice(start, index);
+        lastWord = word;
         if (head && head.stage !== 'heritage') {
-          if (lastWord === 'extends') head.stage = 'heritage';
+          if (word === 'extends') head.stage = 'heritage';
           else if (head.stage === 'name') head.stage = 'body';
           else classHeads.pop();
         }
-        if (lastWord === 'class' && !property) {
+        if (word === 'class' && !property) {
           // Heritage expressions can contain nested classes and delimiters;
           // only a brace at this header's own depth opens its class body.
           classHeads.push({ stage: 'name', expression: !atStatementStart,
             parens: parenStack.length, braces: braceStack.length, brackets: bracketDepth });
         }
-        if (lastWord === 'function' && !property) pendingFunction = { expression: !atStatementStart };
-        noteSig(source[index - 1], property ? '' : lastWord);
+        if (word === 'function' && !property) pendingFunction = { expression: !atStatementStart };
+        noteSig(source[index - 1], property ? '' : word);
+        const header = parenStack.at(-1);
+        const previousCanEndValue = Boolean(previousWordValue) || previousAfterCloseParen
+          || ['"', "'", '`', '0', 'regex', ']', '}', ')'].includes(previousSig);
+        const ofKeyword = !property && word === 'of' && Boolean(header?.forHeader)
+          && header.braces === braceStack.length && header.brackets === bracketDepth
+          && !header.forSemicolon && previousCanEndValue;
+        lastOfKeyword = ofKeyword;
+        lastWordValue = property || (word === 'of' ? !ofKeyword : !['const', 'let', 'var', 'using',
+          'await', 'in', 'instanceof', 'return', 'throw', 'case', 'delete', 'void', 'typeof', 'new',
+          'yield', 'else', 'do', 'for', 'if', 'while', 'with', 'switch', 'catch', 'try', 'finally',
+          'function', 'class', 'extends', 'import', 'export', 'default', 'async'].includes(word));
+        if (word === 'for' && !property) pendingFor = true;
+        else if (!(pendingFor && word === 'await' && !property)) pendingFor = false;
         labelCandidate = atStatementStart;
-        if (['else', 'do', 'try', 'finally', 'catch'].includes(lastWord)) statementStart = true;
-        if (['async', 'export', 'default'].includes(lastWord)) statementStart = atStatementStart;
+        if (['else', 'do', 'try', 'finally', 'catch'].includes(word)) statementStart = true;
+        if (['async', 'export', 'default'].includes(word)) statementStart = atStatementStart;
         continue;
       }
       if (/[0-9]/.test(ch)) {
@@ -368,6 +396,9 @@ function extractJsComments(source) {
       if (ch === '[') bracketDepth += 1;
       if (ch === ']') bracketDepth -= 1;
       if (ch === ';' || label) statementStart = true;
+      const header = parenStack.at(-1);
+      if (ch === ';' && header?.forHeader && header.braces === braceStack.length
+        && header.brackets === bracketDepth) header.forSemicolon = true;
       index += 1;
       continue;
     }
@@ -431,19 +462,77 @@ function scanText(filePath, text) {
   return hits;
 }
 
+const AUTO_COMMENT_CANDIDATES = '#;@!$%^&|:';
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function selectCommentPrefix(message, configured, { edited } = {}) {
+  if (configured !== 'auto') return configured || '#';
+  const lines = String(message).split(/\r?\n/);
+  // Git has already chosen auto's prefix before adding editor commentary.
+  // Lone literal markers, no-editor input and conflicting marker prefixes
+  // cannot establish generated commentary without risking hidden body lines.
+  if (edited !== false) {
+    const generated = new Set(lines.filter((line) => AUTO_COMMENT_CANDIDATES.includes(line[0])
+      && (/^ Please enter the commit message(?: for your changes)?(?:[.\s]|$)/.test(line.slice(1))
+        || /^ ------------------------ >8 ------------------------[ \t]*$/.test(line.slice(1))))
+      .map((line) => line[0]));
+    if (generated.size === 1) {
+      const prefix = [...generated][0];
+      const commentary = lines.filter((line) => line.startsWith(`${prefix} `))
+        .map((line) => line.slice(2).trimEnd());
+      const banner = commentary.some((text) => /^Please enter the commit message(?: for your changes)?(?:[.\s]|$)/.test(text));
+      const guard = commentary.some((text) => text === 'Do not modify or remove the line above.'
+        || text === 'Everything below it will be ignored.');
+      const support = guard || commentary.some((text) => text === `with '${prefix}' will be ignored, and an empty message aborts the commit.`
+        || /^On branch \S/.test(text)
+        || ['Changes to be committed:', 'Changes not staged for commit:', 'Untracked files:'].includes(text));
+      const scissors = commentary.includes('------------------------ >8 ------------------------');
+      if ((banner && support) || (scissors && guard)) return prefix;
+    }
+  }
+  const starts = new Set(lines.map((line) => line[0]));
+  const prefix = [...AUTO_COMMENT_CANDIDATES].find((ch) => !starts.has(ch));
+  if (!prefix) throw new ScanFailure('cannot select a Git comment prefix for core.commentChar=auto');
+  return prefix;
+}
+
+function resolveCommentPrefix(message, gitRunner = git, options) {
+  let configured = '';
+  try {
+    // Git treats the names as aliases; the last configured value wins.
+    // Null records preserve meaningful whitespace and reject embedded newlines.
+    const records = gitRunner(['config', '--null', '--get-regexp', '^core\\.comment(char|string)$']).split('\0');
+    for (const record of records) {
+      const separator = record.indexOf('\n');
+      if (separator !== -1) configured = record.slice(separator + 1);
+    }
+  } catch {}
+  const prefix = selectCommentPrefix(message, configured, options);
+  if (/[\r\n]/.test(prefix)) throw new ScanFailure('configured Git comment prefix contains a newline');
+  return prefix;
+}
+
 function stripGitCommentary(message, {
   cleanup = 'default',
-  edited = /^# Please enter the commit message(?: for your changes)?(?:[.\s]|$)/m.test(message),
+  edited,
+  commentPrefix = '#',
 } = {}) {
-  const mode = !cleanup || cleanup === 'default' ? (edited ? 'strip' : 'whitespace') : cleanup;
-  if (mode === 'whitespace' || mode === 'verbatim' || (mode === 'scissors' && !edited)) return message;
+  const prefix = selectCommentPrefix(message, commentPrefix, { edited });
+  const banner = new RegExp(`^${escapeRegExp(prefix)} Please enter the commit message(?: for your changes)?(?:[.\\s]|$)`);
+  const isEdited = edited === undefined ? message.split(/\r?\n/).some((line) => banner.test(line)) : edited;
+  const mode = !cleanup || cleanup === 'default' ? (isEdited ? 'strip' : 'whitespace') : cleanup;
+  if (mode === 'whitespace' || mode === 'verbatim' || (mode === 'scissors' && !isEdited)) return message;
   if (mode !== 'strip' && mode !== 'scissors') return message;
-  const truncate = edited && mode === 'scissors';
+  const truncate = isEdited && mode === 'scissors';
+  const scissors = new RegExp(`^${escapeRegExp(prefix)} ------------------------ >8 ------------------------[ \\t]*$`);
   const lines = [];
   for (const line of message.split(/\r?\n/)) {
-    if (truncate && /^# ------------------------ >8 ------------------------[ \t]*$/.test(line)) break;
+    if (truncate && scissors.test(line)) break;
     // Keep placeholders so diagnostics retain the original file's line numbers.
-    lines.push(mode === 'strip' && line.startsWith('#') ? '' : line);
+    lines.push(mode === 'strip' && line.startsWith(prefix) ? '' : line);
   }
   return lines.join('\n');
 }
@@ -563,10 +652,12 @@ function main(argv) {
       } catch (err) {
         throw new ScanFailure(`cannot read message file: ${err.message}`);
       }
+      // Git's hook contract sets GIT_EDITOR=: when no message editor runs.
+      const edited = process.env.GIT_EDITOR === ':' ? false : undefined;
       hits = scanCommitMessage(text, {
         cleanup: readCommitCleanup(),
-        // Git's hook contract sets GIT_EDITOR=: when no message editor runs.
-        edited: process.env.GIT_EDITOR === ':' ? false : undefined,
+        commentPrefix: resolveCommentPrefix(text, git, { edited }),
+        edited,
       });
     } else if (tree) {
       hits = scanTree();
@@ -595,6 +686,7 @@ module.exports = {
   scanCommitMessage,
   stripGitCommentary,
   readCommitCleanup,
+  resolveCommentPrefix,
   scanTree,
   formatHits,
   main,

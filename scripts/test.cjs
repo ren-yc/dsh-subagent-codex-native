@@ -49,8 +49,12 @@ function main() {
   const home = path.join(temp, 'home');
   const codexHome = path.join(temp, 'codex-home');
   for (const dir of [suite, home, codexHome, path.join(temp, 'tmp')]) fs.mkdirSync(dir, { recursive: true });
+  const gitPaths = process.platform === 'win32'
+    ? [path.join(process.env.ProgramFiles || 'C:/Program Files', 'Git', 'cmd'),
+      path.join(process.env.ProgramFiles || 'C:/Program Files', 'Git', 'bin')]
+    : [];
   const env = {
-    PATH: [path.dirname(process.execPath), process.platform === 'win32' ? path.join(process.env.SystemRoot || 'C:/Windows', 'System32') : '/usr/bin:/bin'].join(path.delimiter),
+    PATH: [...gitPaths, path.dirname(process.execPath), process.platform === 'win32' ? path.join(process.env.SystemRoot || 'C:/Windows', 'System32') : '/usr/bin:/bin'].join(path.delimiter),
     ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot || 'C:/Windows', WINDIR: process.env.SystemRoot || 'C:/Windows' } : {}),
     HOME: home, USERPROFILE: home, APPDATA: path.join(home, 'AppData/Roaming'),
     LOCALAPPDATA: path.join(home, 'AppData/Local'), XDG_CONFIG_HOME: path.join(home, '.config'),
