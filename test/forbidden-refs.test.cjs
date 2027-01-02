@@ -391,9 +391,32 @@ test('forbidden-refs preserves division after prefix and postfix update expressi
   }
 });
 
+test('forbidden-refs preserves division after Unicode identifiers', () => {
+  for (const name of ['值return', '𐐀return', 'value𐐀return', 'return值', 'return𐐀',
+    '值\u0301return', '值𝟘return', '$return', '_return', '值\u200creturn', '值\u200dreturn']) {
+    for (const divisor of ['2', `/[//${sampleCode}]/.source.length`]) {
+      for (const comment of [`// ${sampleCode}`, `/* ${sampleCode} */`]) {
+        const source = `const ${name} = 4;\n${name} / ${divisor}; ${comment}\n`;
+        assert.doesNotThrow(() => new vm.Script(source), source);
+        const hits = scanner.scanSource('x.cjs', source);
+        assert.equal(hits.length, 1, source);
+        assert.equal(hits[0].line, 2, source);
+        assert.equal(hits[0].text, sampleCode, source);
+      }
+    }
+  }
+  const source = `const value = \`𐐀\`;\n// ${sampleCode} 𐐀\n/* ${sampleCode} 𐐀 */`;
+  assert.deepEqual(scanner.scanSource('x.cjs', source).map(({ line, text }) => ({ line, text })), [
+    { line: 2, text: `${sampleCode} 𐐀` },
+    { line: 3, text: `${sampleCode} 𐐀` },
+  ]);
+});
+
 test('forbidden-refs treats of as a keyword only in for-of headers', () => {
   for (const body of [
     `for (const item of /[//${sampleCode}]/.source) {}\n`,
+    `for (const 值 of /[//${sampleCode}]/.source) {}\n`,
+    `for (const 𐐀 of /[//${sampleCode}]/.source) {}\n`,
     `for (const async of /[//${sampleCode}]/.source) {}\n`,
     `for (const using of /[//${sampleCode}]/.source) {}\n`,
     `for (let async of /[//${sampleCode}]/.source) {}\n`,
@@ -404,6 +427,10 @@ test('forbidden-refs treats of as a keyword only in for-of headers', () => {
     `async function f() { for await (const async of /[//${sampleCode}]/.source) {} }\n`,
     `async function f() { for await (const using of /[//${sampleCode}]/.source) {} }\n`,
     `for (using of /[//${sampleCode}]/.source) {}\n`,
+    `async function f() { for (await using x of /[//${sampleCode}]/.source) {} }\n`,
+    `async function f() { for (await using of of /[//${sampleCode}]/.source) {} }\n`,
+    `async function f() { for await (await using x of /[//${sampleCode}]/.source) {} }\n`,
+    `async function f() { for await (await using of of /[//${sampleCode}]/.source) {} }\n`,
     `async function f() { for await (const item of list) /[//${sampleCode}]/.test(item); }\n`,
     `for (const { item = function() { const value = 4; return value; } } of /[//${sampleCode}]/.source) {}\n`,
     `for (let of = 4; of / 2 > 1; of++) {}\n`,
@@ -420,10 +447,15 @@ test('forbidden-refs treats of as a keyword only in for-of headers', () => {
     `for (using of of / 2) {} /* ${sampleCode} */\n`,
     `async function f() { for await (async of of / 2) {} } // ${sampleCode}\n`,
     `async function f() { for await (using of of / 2) {} } /* ${sampleCode} */\n`,
+    `async function f() { for (await using x of of / 2) {} } // ${sampleCode}\n`,
+    `async function f(){for (await using of of of / 2) {}} // ${sampleCode}\n`,
+    `async function f() { for await (await using x of of / 2) {} } /* ${sampleCode} */\n`,
+    `async function f() { for await (await using of of of / 2) {} } /* ${sampleCode} */\n`,
   ]) {
     assert.doesNotThrow(() => new vm.Script(withComment), withComment);
     const hits = scanner.scanSource('x.cjs', withComment);
     assert.equal(hits.length, 1, withComment);
+    assert.equal(hits[0].line, 1, withComment);
     assert.equal(hits[0].text, sampleCode, withComment);
   }
 });
@@ -554,6 +586,8 @@ function assertRegexBoundary(prefix, ending = '') {
 test('forbidden-refs distinguishes class declaration boundaries from regex contents', () => {
   for (const prefix of [
     'class C {}',
+    'class 值 {}',
+    'class 𐐀 {}',
     'class C extends Base {}',
     'class C extends mixin({}) {}',
     'class C extends registry[{}] {}',

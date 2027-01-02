@@ -103,8 +103,8 @@ function extractJsComments(source) {
     if (buffer.trim()) segments.push({ line: bufferLine, text: buffer });
     buffer = '';
   };
-  const isIdentStart = (ch) => /[A-Za-z_$]/.test(ch);
-  const isIdentPart = (ch) => /[A-Za-z0-9_$]/.test(ch);
+  const isIdentStart = (ch) => /[\p{ID_Start}$_]/u.test(ch);
+  const isIdentPart = (ch) => /[\p{ID_Continue}$\u200c\u200d]/u.test(ch);
   const currentClassHead = () => {
     const head = classHeads.at(-1);
     return head && head.parens === parenStack.length && head.braces === braceStack.length
@@ -180,8 +180,8 @@ function extractJsComments(source) {
     }
   };
   while (index < source.length) {
-    const ch = source[index];
-    const next = source[index + 1];
+    const ch = String.fromCodePoint(source.codePointAt(index));
+    const next = source[index + ch.length];
     if (mode === 'line') {
       if (ch === '\n') {
         flush();
@@ -191,7 +191,7 @@ function extractJsComments(source) {
         continue;
       }
       buffer += ch;
-      index += 1;
+      index += ch.length;
       continue;
     }
     if (mode === 'block') {
@@ -209,7 +209,7 @@ function extractJsComments(source) {
         continue;
       }
       buffer += ch;
-      index += 1;
+      index += ch.length;
       continue;
     }
     if (mode === 'template') {
@@ -233,7 +233,7 @@ function extractJsComments(source) {
         continue;
       }
       if (ch === '\n') line += 1;
-      index += 1;
+      index += ch.length;
       continue;
     }
     if (mode === 'code') {
@@ -283,6 +283,7 @@ function extractJsComments(source) {
           control: pendingFor || Boolean(lastWord && ['if', 'while', 'for', 'with', 'switch', 'catch'].includes(lastWord)),
           forHeader: pendingFor,
           forSemicolon: false,
+          awaitUsing: false,
           braces: braceStack.length,
           brackets: bracketDepth,
           functionBody: pendingFunction,
@@ -337,8 +338,12 @@ function extractJsComments(source) {
         const previousAfterCloseParen = afterCloseParen;
         const previousWordValue = lastWordValue;
         const start = index;
-        index += 1;
-        while (index < source.length && isIdentPart(source[index])) index += 1;
+        index += ch.length;
+        while (index < source.length) {
+          const part = String.fromCodePoint(source.codePointAt(index));
+          if (!isIdentPart(part)) break;
+          index += part.length;
+        }
         const word = source.slice(start, index);
         lastWord = word;
         if (head && head.stage !== 'heritage') {
@@ -353,15 +358,16 @@ function extractJsComments(source) {
             parens: parenStack.length, braces: braceStack.length, brackets: bracketDepth });
         }
         if (word === 'function' && !property) pendingFunction = { expression: !atStatementStart };
-        noteSig(source[index - 1], property ? '' : word);
+        noteSig(word, property ? '' : word);
         const header = parenStack.at(-1);
         const inForHeader = Boolean(header?.forHeader)
           && header.braces === braceStack.length && header.brackets === bracketDepth
           && !header.forSemicolon;
         // A bare `async` or `using` before `of` is the loop variable, as in
-        // `for (using of of / 2)`, not a declaration keyword.
+        // `for (using of of / 2)`, not a declaration keyword. `await using`
+        // always begins a declaration.
         const bareForVariable = inForHeader && !previousWordValue && word === 'of'
-          && (previousWord === 'async' || previousWord === 'using');
+          && (previousWord === 'async' || (previousWord === 'using' && !header.awaitUsing));
         const previousCanEndValue = Boolean(previousWordValue) || previousAfterCloseParen
           || bareForVariable
           || ['"', "'", '`', '0', 'regex', ']', '}', ')'].includes(previousSig);
@@ -370,6 +376,7 @@ function extractJsComments(source) {
         // a declaration keyword such as `for (using of ...)`.
         const forVariable = inForHeader && !previousWordValue && !ofKeyword
           && ['const', 'let', 'var', 'using'].includes(previousWord);
+        if (inForHeader) header.awaitUsing = word === 'using' && previousWord === 'await';
         lastOfKeyword = ofKeyword;
         lastWordValue = property || forVariable || (word === 'of' ? !ofKeyword : !['const', 'let', 'var', 'using',
           'await', 'in', 'instanceof', 'return', 'throw', 'case', 'delete', 'void', 'typeof', 'new',
@@ -411,7 +418,7 @@ function extractJsComments(source) {
       const header = parenStack.at(-1);
       if (ch === ';' && header?.forHeader && header.braces === braceStack.length
         && header.brackets === bracketDepth) header.forSemicolon = true;
-      index += 1;
+      index += ch.length;
       continue;
     }
   }
