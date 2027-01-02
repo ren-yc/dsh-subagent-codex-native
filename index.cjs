@@ -211,17 +211,41 @@ function probeCodexVersion(launcher, prefixArgs) {
   return '0.0.0';
 }
 
-function killProcessTree(proc) {
-  if (!proc || !proc.pid) return;
-  if (process.platform === 'win32') {
-    try {
-      const k = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-      k.on('error', () => {});
-    } catch {}
-    return;
+function killProcessTree(proc, { platform = process.platform, spawnImpl = spawn, treeWaitMs = 500 } = {}) {
+  if (!proc || !proc.pid) return null;
+  if (platform === 'win32') {
+    // taskkill /T enumerates children through the live root PID; killing the
+    // root first can leave its command children running. Wait for the bounded
+    // tree-termination command, then let the caller fall back to killing root.
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer;
+      let child;
+      const finish = (timedOut = false) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (timedOut) {
+          try { child.kill('SIGKILL'); } catch {}
+          try { child.unref(); } catch {}
+        }
+        resolve();
+      };
+      timer = setTimeout(() => finish(true), treeWaitMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      try {
+        child = spawnImpl('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      } catch {
+        finish();
+        return;
+      }
+      if (!child || typeof child.once !== 'function') { finish(); return; }
+      child.once('error', () => finish());
+      child.once('exit', () => finish());
+    });
   }
   try { process.kill(-proc.pid, 'SIGKILL'); } catch {}
-  try { proc.kill('SIGKILL'); } catch {}
+  return null;
 }
 
 function buildCodexChildEnv(source = process.env) {
@@ -498,6 +522,7 @@ class AppServerClient {
     this.extraArgs = Array.isArray(opts.extraArgs) ? opts.extraArgs : [];
     this.defaultCwd = opts.defaultCwd;
     this.spawnImpl = opts.spawnImpl || null;
+    this.retirementOptions = opts.retirementOptions;
     this.workerEnv = opts.env ? Object.freeze(buildCodexChildEnv(opts.env)) : undefined;
 
     this.proc = null;
@@ -765,19 +790,25 @@ class AppServerClient {
 
   get retired() { return Promise.all([...this.pendingRetirements]); }
 
-  retireProcess(proc) {
-    if (!proc || this.retiredProcesses.has(proc)) return;
-    if (proc.exitCode != null || proc.signalCode != null) return;
+  retireProcess(proc, options = this.retirementOptions) {
+    if (!proc) return null;
+    const previous = this.retiredProcesses.get(proc);
+    if (previous) return previous.treeAttempt;
+    if (proc.exitCode != null || proc.signalCode != null) return null;
     const exited = new Promise((resolve) => {
       // A kill request is not exit confirmation, including on Windows. Without
       // an exit event, keep uncertainty; the Host bounds its own handoff wait.
       if (typeof proc.once === 'function') proc.once('exit', resolve);
     });
-    this.retiredProcesses.set(proc, exited);
+    const retirement = { treeAttempt: null };
+    this.retiredProcesses.set(proc, retirement);
     this.pendingRetirements.add(exited);
     exited.then(() => this.pendingRetirements.delete(exited));
-    killProcessTree(proc);
-    try { proc.kill('SIGKILL'); } catch {}
+    const killRoot = () => { try { proc.kill('SIGKILL'); } catch {} };
+    const treeKill = killProcessTree(proc, options);
+    if (treeKill) retirement.treeAttempt = treeKill.then(killRoot, killRoot);
+    else killRoot();
+    return retirement.treeAttempt;
   }
 
   dispose() {
@@ -790,8 +821,11 @@ class AppServerClient {
     for (const [, p] of this.pending) p.reject(new Error('plugin disposed'));
     this.pending.clear();
     if (proc) {
-      this.retireProcess(proc);
-      try { proc.stdin.end(); } catch {}
+      const treeAttempt = this.retireProcess(proc);
+      // EOF can terminate the live root before taskkill enumerates its children.
+      const endInput = () => { try { proc.stdin.end(); } catch {} };
+      if (treeAttempt) treeAttempt.then(endInput, endInput);
+      else endInput();
     }
   }
 }

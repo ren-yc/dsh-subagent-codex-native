@@ -8,6 +8,7 @@ const { selectAgentInputs } = require('./input.cjs');
 const { createWorkerRuntime } = require('./worker-runtime.cjs');
 const { RelayStateStore } = require('./store.cjs');
 const { RelayPolicy, policyChanged } = require('./policy.cjs');
+const defaultProcessIdentity = require('./process-identity.cjs');
 const {
   classifyRpcFailure,
   isConflictOrNoActiveError,
@@ -93,6 +94,8 @@ class RelayBroker {
     // A scoped Host can unmount and leave a child to an ancestor Host in the
     // same DSH root; retirement evidence must survive that ownership change.
     this.retirementTracker = sharedRetirementTracker(ctx);
+    this.processIdentity = deps?.processIdentity || defaultProcessIdentity;
+    this.processIdentities = new WeakMap();
     this.shareAux = shareAux;
     this.stateDir = config.relay?.stateDir;
     this.waitSliceMs = config.relay?.waitSliceMs ?? 8000;
@@ -505,6 +508,41 @@ class RelayBroker {
   retiredTransportPending(sessionId) {
     return this.retirementTracker.pending(sessionId)
       || [...this.pendingRetirements].some((retirement) => retirement.pending && retirement.sessionId === sessionId);
+  }
+
+  async captureServerProcess(runtime) {
+    const client = runtime?.client;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const proc = client?.proc;
+      if (!proc || !Number.isSafeInteger(proc.pid) || proc.pid <= 0 || proc.exitCode != null
+        || proc.signalCode != null || proc.killed) {
+        throw new Error('codex-native-relay: app-server process is not available to record submission identity');
+      }
+      let identity = this.processIdentities.get(proc);
+      if (!identity) {
+        identity = await this.processIdentity.captureProcessIdentity(proc.pid);
+        if (!defaultProcessIdentity.validIdentity(identity) || identity.pid !== proc.pid) {
+          throw new Error('codex-native-relay: cannot record app-server process identity before turn/start');
+        }
+        this.processIdentities.set(proc, identity);
+      }
+      if (client.proc === proc && proc.exitCode == null && proc.signalCode == null && !proc.killed) {
+        return { proc, identity };
+      }
+    }
+    throw new Error('codex-native-relay: app-server process changed while recording submission identity');
+  }
+
+  async serverProcessMayStillReceive(op) {
+    if (op?.kind !== 'start') return false;
+    // Legacy intents may omit identity. Positive history can still confirm
+    // them, but absence of identity is never proof that their receiver exited.
+    if (!op.serverProcess) return true;
+    try {
+      return await this.processIdentity.inspectProcessIdentity(op.serverProcess) !== 'gone';
+    } catch {
+      return true;
+    }
   }
 
   retireRuntime(state) {
@@ -979,8 +1017,15 @@ class RelayBroker {
     if (state.inflightOp) {
       const op = state.inflightOp;
       const liveTransport = transportMayStillReceive(runtime, state.inflightTransport);
-      const mayStillReceive = op.kind === 'start' && (liveTransport || this.retiredTransportPending(state.sessionId));
-      if (!liveTransport) state.inflightTransport = undefined;
+      const retiredPending = this.retiredTransportPending(state.sessionId);
+      const proc = state.inflightTransport?.proc;
+      const observedExit = proc && (proc.exitCode != null || proc.signalCode != null);
+      const persistedPending = op.kind === 'start' && !liveTransport && !retiredPending && !observedExit
+        ? await this.serverProcessMayStillReceive(op) : false;
+      const mayStillReceive = op.kind === 'start' && (liveTransport || retiredPending || persistedPending);
+      // Keep exact exit evidence while incomplete history still leaves the op
+      // unresolved, especially for legacy intents with no persisted identity.
+      if (!liveTransport && !observedExit) state.inflightTransport = undefined;
       const res = await reconcileInflightOp(runtime, state.threadId, op, { cwd, signal, mayStillReceive });
       this.assertGeneration(state, generation, signal);
       if (res.outcome === 'confirmed') {
@@ -1062,9 +1107,15 @@ class RelayBroker {
     runtime.controller.config.workspaceRoots = [cwd];
     let durableGuard;
     const policyGuard = this.policy.threadSendGuard(state, snapshot, generation, signal);
+    let submissionProc;
     const sendGuard = (method, params) => {
       policyGuard(method, params);
-      if (method === 'turn/start') durableGuard();
+      if (method === 'turn/start') {
+        if (!submissionProc || runtime.client.proc !== submissionProc) {
+          throw new Error('codex-native-relay: app-server process changed before turn/start');
+        }
+        durableGuard();
+      }
       if (params?.cwd !== undefined && params.cwd !== snapshot.cwd) throw policyChanged('The request cwd differs from the current child policy.');
       if (method === 'turn/start') {
         const expected = runtime.controller.sandboxPolicyObject(snapshot.cwd);
@@ -1090,6 +1141,8 @@ class RelayBroker {
     this.assertGeneration(state, generation, signal);
     const expectedPrevTurnId = latestTurns[0]?.id || state.lastTurnId || undefined;
     const clientId = batchIdOf(ids, 'start');
+    const { proc: capturedProc, identity: serverProcess } = await this.captureServerProcess(runtime);
+    submissionProc = capturedProc;
 
     // Persist submission intent BEFORE RPC (write-ahead).
     state.inflightTransport = undefined;
@@ -1101,6 +1154,7 @@ class RelayBroker {
       expectedPrevTurnId: expectedPrevTurnId || null,
       expectedTurnId: null,
       startedAt: Date.now(),
+      serverProcess,
     };
     this.markIdsProcessed(state, ids);
     state.phase = 'running';
@@ -1168,9 +1222,11 @@ class RelayBroker {
         throw err;
       }
       // Ambiguous failure: reconcile immediately before deciding anything.
+      const transportAlive = transportMayStillReceive(runtime, state.inflightTransport)
+        || this.retiredTransportPending(state.sessionId);
+      const persistedAlive = transportAlive ? false : await this.serverProcessMayStillReceive(state.inflightOp);
       const rec = await reconcileInflightOp(runtime, state.threadId, state.inflightOp, {
-        cwd, signal: null, mayStillReceive: transportMayStillReceive(runtime, state.inflightTransport)
-          || this.retiredTransportPending(state.sessionId),
+        cwd, signal: null, mayStillReceive: transportAlive || persistedAlive,
       });
       this.assertGeneration(state, generation, turnSignal);
       if (rec.outcome === 'confirmed') {

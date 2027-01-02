@@ -21,6 +21,24 @@ function inside(root, target) {
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
+const UNSUPPORTED_DIRECTORY_SYNC = new Set(['EISDIR', 'EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'EBADF', 'ENOSYS']);
+
+function syncDirectory(directory) {
+  let fd;
+  try {
+    fd = fs.openSync(directory, fs.constants.O_RDONLY);
+    fs.fsyncSync(fd);
+  } catch (error) {
+    // Some platforms (notably Windows) cannot fsync a directory handle even
+    // though the atomic rename already protects against partial snapshot files.
+    if (!UNSUPPORTED_DIRECTORY_SYNC.has(error?.code)) throw error;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
 // Resolve even an absent leaf through its nearest existing ancestor. Writable
 // aliases count as the same domain as their resolved filesystem location.
 function resolveLocation(target) {
@@ -176,6 +194,7 @@ class TrustedStateDirectory {
       const opened = fs.fstatSync(fd, { bigint: true });
       if (!opened.isFile() || opened.nlink !== 1n) fail(`invalid new state file: ${temp}`);
       fs.writeFileSync(fd, text, 'utf8');
+      fs.fsyncSync(fd);
       this.assertTrusted();
       if (!sameFile(opened, this.assertFile(temp))) fail(`new state file was replaced: ${temp}`);
       this.assertFile(file, true);
@@ -184,6 +203,9 @@ class TrustedStateDirectory {
       this.assertTrusted();
       if (!sameFile(opened, this.assertFile(file, false, true))) fail(`state file was replaced after rename: ${file}`);
       this.files.set(path.resolve(file), opened);
+      syncDirectory(path.dirname(file));
+      this.assertTrusted();
+      if (!sameFile(opened, this.assertFile(file))) fail(`state file was replaced after directory sync: ${file}`);
     } finally {
       try { fs.closeSync(fd); } finally {
         if (!renamed) {

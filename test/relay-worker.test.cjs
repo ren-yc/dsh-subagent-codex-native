@@ -6,8 +6,9 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
 const { AppServerClient, Controller, fixture, relayHeader, relayConfig, relayBroker,
-  userMsg, writeControl, readTranscript, withCodexHome, until } = require('./helpers.cjs');
+  testProcessIdentity, userMsg, writeControl, readTranscript, withCodexHome, until } = require('./helpers.cjs');
 const { RelayBroker } = require('../relay/broker.cjs');
+const realProcessIdentity = require('../relay/process-identity.cjs');
 const { TOOL_NAME } = require('../relay/constants.cjs');
 const { sessionPersistenceFixture } = require('./session-persistence.cjs');
 
@@ -82,7 +83,8 @@ test('disposal fences pending cold recovery without cancellation writes or false
           launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')], fixedVersion: '0.179.0',
           workspaceRoots: [f.cwd], workerEnv: f.workerEnv, sandbox: 'workspace-write',
           relay: { enabled: true, stateDir, waitSliceMs: 20 } };
-        const make = () => new RelayBroker({ config, ctx: persistence.ctx, recordApi: persistence.recordApi, deps: { AppServerClient, Controller } });
+        const make = () => new RelayBroker({ config, ctx: persistence.ctx, recordApi: persistence.recordApi,
+          deps: { AppServerClient, Controller, processIdentity: testProcessIdentity } });
         const threadId = 'thread-existing';
         fs.writeFileSync(path.join(f.codexHome, 'state.json'), JSON.stringify({ nextThread: 2, nextTurn: 3,
           threads: { [threadId]: { id: threadId, cwd: f.cwd, turns: [
@@ -837,10 +839,12 @@ test('unconfirmed retirement blocks negative start proof through replacement and
       const old = make();
       st.after(() => old.dispose());
       const messages = [userMsg('held-start', 'WAIT_FOR_TRANSPORT_EXIT')];
-      writeControl(f, { acceptStartDelay: 10000 });
+      writeControl(f, { acceptStartGate: true });
       assert.equal((await old.step({ sessionId: id, messages, exec: execOf(id) })).status, 'uncertain');
       const state = old.getState(id);
       const clientId = state.inflightOp.clientId;
+      const originalProcess = state.runtime.client.proc;
+      const originalIdentity = state.inflightOp.serverProcess;
       const gate = deferred();
       st.after(gate.resolve);
       Object.defineProperty(state.runtime.client, 'retired', { get: () => gate.promise });
@@ -879,6 +883,12 @@ test('unconfirmed retirement blocks negative start proof through replacement and
       gate.resolve();
       await active.retirement;
       assert.equal(active.retiredTransportPending(id), false);
+      // The synthetic retirement gate does not terminate the real mock process;
+      // Windows taskkill/EOF ordering can leave it live after the gate settles.
+      await until(() => originalProcess.exitCode != null || originalProcess.signalCode != null,
+        'original app-server observed exit after retirement');
+      await until(async () => await active.processIdentity.inspectProcessIdentity(originalIdentity) === 'gone',
+        'original app-server identity gone after retirement');
       await active.reconcilePendingState(current, current.runtime, f.cwd, null);
       assert.equal(current.inflightOp, undefined, 'confirmed retirement allows authoritative non-delivery proof');
       assert.equal(current.processedIds.has('held-start'), retirement === 'release', 'released inputs retain their cancellation tombstone');
@@ -900,12 +910,14 @@ test('retiring a process before start acceptance permits history-based recovery 
       const stateDir = path.join(f.root, 'state');
       const broker = setupBroker(f, header, stateDir, { rpcTimeoutMs: 120 });
       st.after(() => broker.dispose());
-      writeControl(f, { acceptStartDelay: 10000 });
+      writeControl(f, { acceptStartGate: true });
       const messages = [userMsg('retired-start', 'RECOVER_AFTER_START_PROCESS_EXIT')];
       assert.equal((await broker.step({ sessionId: id, messages, exec: execOf(id) })).status, 'uncertain');
       const state = broker.getState(id);
       const threadId = state.threadId;
       const client = state.runtime.client;
+      const originalProcess = client.proc;
+      const originalIdentity = state.inflightOp.serverProcess;
       const generation = state.inflightTransport.generation;
       let recovered = broker;
       if (retirement === 'process exit') {
@@ -921,6 +933,12 @@ test('retiring a process before start acceptance permits history-based recovery 
         st.after(() => recovered.dispose());
         assert.equal(recovered.getState(id).inflightTransport, undefined);
       }
+      // Recovery polls are not an exit barrier: wait for the old receiver to
+      // terminate before expecting negative history to permit another start.
+      await until(() => originalProcess.exitCode != null || originalProcess.signalCode != null,
+        'original app-server observed exit before recovery');
+      await until(async () => await recovered.processIdentity.inspectProcessIdentity(originalIdentity) === 'gone',
+        'original app-server identity gone before recovery');
       writeControl(f, {});
       const completed = await driveUntilSettled(recovered, id, messages);
       const current = recovered.getState(id);
@@ -943,8 +961,80 @@ test('retiring a process before start acceptance permits history-based recovery 
   }
 });
 
+async function assertDelayedColdRestart(t, legacyIdentity) {
+  const f = fixture();
+  withCodexHome(t, f);
+  const id = 'relay-cold-delayed-start';
+  const header = relayHeader(id, f.cwd);
+  const stateDir = path.join(f.root, 'state');
+  const messages = [userMsg('cold-start-input', 'COLD_RESTART_LATE_ACCEPT')];
+  writeControl(f, { acceptStartGate: true });
+  const original = setupBroker(f, header, stateDir, { rpcTimeoutMs: 120 });
+  t.after(() => original.dispose());
+  original.processIdentity = realProcessIdentity;
+  assert.equal((await original.step({ sessionId: id, messages, exec: execOf(id) })).status, 'uncertain');
+  const originalState = original.getState(id);
+  const threadId = originalState.threadId;
+  const clientId = originalState.inflightOp.clientId;
+  const oldProcess = originalState.runtime.client.proc;
+  assert.ok(originalState.inflightOp.serverProcess?.startTime, 'app-server identity persisted with the intent');
+  assert.equal(originalState.inflightOp.serverProcess.pid, oldProcess.pid);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, `${id}.json`), 'utf8')).inflightOp.serverProcess.pid, oldProcess.pid);
+  assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 1);
+  if (legacyIdentity) {
+    const file = path.join(stateDir, `${id}.json`);
+    const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
+    delete snapshot.inflightOp.serverProcess;
+    fs.writeFileSync(file, JSON.stringify(snapshot));
+  }
+
+  const restarted = setupBroker(f, header, stateDir, { rpcTimeoutMs: 120 });
+  t.after(() => restarted.dispose());
+  restarted.processIdentity = realProcessIdentity;
+  const pending = await restarted.step({ sessionId: id, messages, exec: execOf(id) });
+  assert.equal(pending.status, 'uncertain');
+  const pendingState = restarted.getState(id);
+  assert.equal(pendingState.inflightOp.clientId, clientId);
+  assert.equal(pendingState.processedIds.has('cold-start-input'), true);
+  assert.equal(pendingState.inflightTransport, undefined);
+  assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 1,
+    'no duplicate start while the old process can still accept the original request');
+
+  writeControl(f, {});
+  fs.writeFileSync(path.join(f.codexHome, 'accept-start.gate'), 'release');
+  let acceptedTurn;
+  await until(() => {
+    try {
+      const server = JSON.parse(fs.readFileSync(path.join(f.codexHome, 'state.json'), 'utf8'));
+      acceptedTurn = server.threads?.[threadId]?.turns?.find((turn) =>
+        turn.items?.some((item) => item.clientId === clientId));
+      return acceptedTurn?.status === 'completed';
+    } catch {
+      return false;
+    }
+  }, 'late acceptance by the old app-server');
+  // The mock reads its persisted history once at startup. Restart this reader
+  // after late acceptance so it can see the old receiver's newly saved turn.
+  const reader = pendingState.runtime.client;
+  assert.equal(reader.proc.kill(), true);
+  await until(() => reader.proc === null, 'restarted history reader exit');
+  const settled = await driveUntilSettled(restarted, id, messages);
+  assert.equal(settled.status, 'completed');
+  assert.equal(settled.threadId, threadId);
+  assert.equal(restarted.getState(id).inflightOp, undefined);
+  assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 1,
+    'late acceptance is confirmed from history without a second start');
+}
+
+test('cold restart stays uncertain while the old app-server may accept a delayed start', async (t) => {
+  for (const legacyIdentity of [false, true]) {
+    await t.test(legacyIdentity ? 'legacy intent without identity' : 'persisted process identity',
+      (st) => assertDelayedColdRestart(st, legacyIdentity));
+  }
+});
+
 test('start reconciliation retains the exact process until observed termination', async (t) => {
-  for (const retired of ['live', 'disposed', 'restarted', 'missing process', 'exited', 'signalled', 'killed', 'replaced client']) {
+  for (const retired of ['live', 'disposed', 'restarted', 'missing process', 'exited', 'signalled', 'killed', 'replaced client', 'cold restart']) {
     await t.test(retired, async (st) => {
       const f = fixture();
       const id = 'relay-start-transport-liveness';
@@ -968,11 +1058,20 @@ test('start reconciliation retains the exact process until observed termination'
       if (retired === 'signalled') client.proc.signalCode = 'SIGKILL';
       if (retired === 'killed') client.proc.killed = true;
       if (retired === 'replaced client') runtime.client = { ...client };
+      if (retired === 'cold restart') state.inflightTransport = undefined;
+      if (retired === 'exited' || retired === 'signalled') {
+        client.call = async () => { throw new Error('history unavailable after observed exit'); };
+        await broker.reconcilePendingState(state, runtime, f.cwd, null);
+        assert.equal(state.phase, 'uncertain');
+        assert.equal(state.inflightTransport.proc, client.proc, 'exact exit evidence survives unavailable history');
+        assert.equal(state.processedIds.has('pending-input'), true);
+        client.call = async () => ({ data: [] });
+      }
       await broker.reconcilePendingState(state, runtime, f.cwd, null);
       const pending = !['exited', 'signalled'].includes(retired);
       assert.equal(state.phase, pending ? 'uncertain' : 'idle');
       assert.equal(Boolean(state.inflightOp), pending);
-      assert.equal(Boolean(state.inflightTransport), pending);
+      assert.equal(Boolean(state.inflightTransport), pending && retired !== 'cold restart');
       assert.equal(state.processedIds.has('pending-input'), pending);
     });
   }
@@ -1055,7 +1154,8 @@ test('conflicting threadId between persisted snapshot and Session plugin record 
     sandbox: 'workspace-write',
     relay: { enabled: true, stateDir, waitSliceMs: 60 },
   };
-  const b1 = new RelayBroker({ config, baseConfig: config, deps: { AppServerClient, Controller }, ctx, recordApi: fakeRecordApi });
+  const b1 = new RelayBroker({ config, baseConfig: config,
+    deps: { AppServerClient, Controller, processIdentity: testProcessIdentity }, ctx, recordApi: fakeRecordApi });
   t.after(() => b1.dispose());
   const first = await driveUntilSettled(b1, id, [userMsg('cf-1', 'first')]);
   assert.ok(first.threadId);
@@ -1068,7 +1168,8 @@ test('conflicting threadId between persisted snapshot and Session plugin record 
   snap.threadId = 'thread-DIFFERENT';
   fs.writeFileSync(snapFile, JSON.stringify(snap), 'utf8');
 
-  const b2 = new RelayBroker({ config, baseConfig: config, deps: { AppServerClient, Controller }, ctx, recordApi: fakeRecordApi });
+  const b2 = new RelayBroker({ config, baseConfig: config,
+    deps: { AppServerClient, Controller, processIdentity: testProcessIdentity }, ctx, recordApi: fakeRecordApi });
   t.after(() => b2.dispose());
   await assert.rejects(
     () => b2.step({ sessionId: id, messages: [userMsg('cf-2', 'after restart')], exec: execOf(id) }),
@@ -1132,7 +1233,7 @@ test('multiple relay children on one broker stay isolated and never cross-steer'
       relay: { enabled: true, waitSliceMs: 80, stateDir: path.join(f.root, 'state') },
     },
     baseConfig: { workspaceRoots: [f.cwd], sandbox: 'workspace-write', codexBin: process.execPath },
-    deps: { AppServerClient, Controller },
+    deps: { AppServerClient, Controller, processIdentity: testProcessIdentity },
     ctx: {
       get(name) {
         if (name === 'agents') return { get: (sid) => liveAgents.get(sid) };
@@ -1218,7 +1319,7 @@ test('thread binding survives stateDir deletion via Session plugin records (no r
   const makeB = (sb) => new RelayBroker({
     config: { ...config, sandbox: sb || 'workspace-write' },
     baseConfig: { ...config, sandbox: sb || 'workspace-write' },
-    deps: { AppServerClient, Controller },
+    deps: { AppServerClient, Controller, processIdentity: testProcessIdentity },
     ctx,
     recordApi,
   });
@@ -1317,7 +1418,7 @@ test('cross-process resume never forks a new thread when adapter noteAdapterCall
   const makeB = () => new RelayBroker({
     config: baseCfg,
     baseConfig: baseCfg,
-    deps: { AppServerClient, Controller },
+    deps: { AppServerClient, Controller, processIdentity: testProcessIdentity },
     ctx,
     recordApi,
   });

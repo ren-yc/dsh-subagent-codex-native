@@ -374,6 +374,19 @@ test('incomplete submission intents are corrupt and cannot lose processed input 
     const intent = { ...op, expectedPrevTurnId: expected, expectedTurnId: expected };
     await recover(JSON.parse(JSON.stringify(intent)), false, 'optional start turn references');
   }
+  // Computed from the fixed Unix epoch; never copied from a local OS probe.
+  const startTime = process.platform === 'win32'
+    ? String(116444736000000000n + 864000000000n)
+    : process.platform === 'linux' ? '86400' : 'Fri Jan 2 00:00:00 1970';
+  const serverProcess = { pid: 4321, platform: process.platform, startTime };
+  await recover({ ...op, kind: 'start', serverProcess }, false, 'start with app-server identity');
+  for (const invalid of [null, [], {}, { ...serverProcess, pid: 0 }, { ...serverProcess, pid: 1.5 },
+    { ...serverProcess, pid: '4321' }, { ...serverProcess, platform: '' },
+    { ...serverProcess, startTime: '' }, { ...serverProcess, startTime: 123 }]) {
+    await recover({ ...op, kind: 'start', serverProcess: invalid }, true, 'invalid start app-server identity');
+  }
+  await recover({ ...op, kind: 'steer', expectedTurnId: 'active-turn', serverProcess }, true,
+    'steer must not carry an app-server identity');
 });
 
 test('failed atomic writes remove their partial temp file and preserve the previous target', () => {

@@ -106,12 +106,14 @@ function makeBroker(overrides = {}) {
 
 function makeMockDeps({ completionDelayMs = 60 } = {}) {
   const runtimes = [];
+  const processes = new Map();
   class FakeAppServerClient {
     constructor(opts) {
       this.opts = opts;
       this.generation = 1;
       this.listeners = new Set();
-      this.proc = {};
+      this.proc = { pid: 1000 + processes.size, exitCode: null, signalCode: null, killed: false };
+      processes.set(this.proc.pid, this.proc);
     }
     onEvent(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
     dispose() { this.disposed = true; }
@@ -202,7 +204,17 @@ function makeMockDeps({ completionDelayMs = 60 } = {}) {
     }
   }
   makeMockDeps.runtimes = runtimes;
-  return { AppServerClient: FakeAppServerClient, Controller: FakeController };
+  return {
+    AppServerClient: FakeAppServerClient,
+    Controller: FakeController,
+    processIdentity: {
+      async captureProcessIdentity(pid) { return { pid, platform: 'linux', startTime: String(pid) }; },
+      async inspectProcessIdentity(identity) {
+        const proc = processes.get(identity.pid);
+        return proc && proc.exitCode == null && proc.signalCode == null ? 'alive' : 'gone';
+      },
+    },
+  };
 }
 
 test('relay config defaults and validation', () => {
@@ -456,6 +468,20 @@ test('broker reuses one Codex thread for follow-up turns and steers new lead inp
   assert.equal(broker.getState('child-1').turnsOnThread, 2);
   assert.equal(cwd.length > 0, true);
   broker.dispose();
+});
+
+test('broker rejects submission when app-server identity cannot be captured', async (t) => {
+  const deps = makeMockDeps();
+  deps.processIdentity.captureProcessIdentity = async () => null;
+  const { broker } = makeBroker({ deps });
+  t.after(() => broker.dispose());
+  await assert.rejects(() => broker.step({ sessionId: 'child-1',
+    messages: [{ id: 'identity-input', role: 'user', content: [{ type: 'text', text: 'must not submit' }],
+      source: { kind: 'agent-message' } }], exec: { agent: { id: 'child-1' } } }),
+  /cannot record app-server process identity before turn\/start/);
+  assert.equal(makeMockDeps.runtimes[0].calls.startTurn, 0);
+  assert.equal(broker.getState('child-1').inflightOp, undefined);
+  assert.equal(broker.getState('child-1').processedIds.has('identity-input'), false);
 });
 
 test('broker enforces permission intersection, hidden tool isolation and identity at step time', async () => {

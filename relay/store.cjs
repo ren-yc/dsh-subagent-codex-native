@@ -5,6 +5,7 @@ const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
 const { TrustedStateDirectory, UnsafeStateDirectoryError } = require('./trusted-state-dir.cjs');
 const { SessionDurabilityProof } = require('./session-durability.cjs');
+const { validIdentity } = require('./process-identity.cjs');
 
 const RECORD_TYPE = 'plugin:dsh-subagent-codex-native/relay-state';
 const CANCELLATION_RECORD_TYPE = 'plugin:dsh-subagent-codex-native/relay-cancellation';
@@ -162,6 +163,12 @@ function validateSnapshot(snapshot) {
         if (typeof op[field] !== 'string' || !op[field]) {
           throw new Error(`snapshot inflightOp ${field} must be a non-empty string`);
         }
+      }
+    }
+    if (op.serverProcess !== undefined) {
+      if (op.kind !== 'start') throw new Error('snapshot steer operation cannot include serverProcess');
+      if (!validIdentity(op.serverProcess)) {
+        throw new Error('snapshot inflightOp serverProcess has an invalid pid, platform, OS start token or startTimeKind');
       }
     }
   }

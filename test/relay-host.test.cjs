@@ -5,13 +5,25 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
-const { AppServerClient, Controller, fixture, until } = require('./helpers.cjs');
+const { AppServerClient, Controller, fixture, until, testProcessIdentity } = require('./helpers.cjs');
 const { applyRelayHost, normalizeRelayConfig } = require('../relay/host.cjs');
 const { RelayHostRegistry } = require('../relay/host-registry.cjs');
 const { RelayLlmAdapter } = require('../relay/adapter.cjs');
 const { PRESET_ID, PROVIDER, MODEL, SERVICE_NAME, TOOL_NAME } = require('../relay/constants.cjs');
 const { sessionPersistenceFixture } = require('./session-persistence.cjs');
 const toolsPlugin = require('../relay/tools.cjs');
+
+const retiredServerProcess = { pid: 42, platform: 'linux', startTime: '987654' };
+const processIdentity = {
+  ...testProcessIdentity,
+  async inspectProcessIdentity(identity) {
+    // Manually seeded starts below model a receiver whose exit is confirmed
+    // once the fixture's separate retirement promise settles.
+    if (identity.pid === retiredServerProcess.pid && identity.platform === retiredServerProcess.platform
+      && identity.startTime === retiredServerProcess.startTime) return 'gone';
+    return testProcessIdentity.inspectProcessIdentity(identity);
+  },
+};
 
 const installs = JSON.parse(process.env.DSH_TEST_INSTALLS || '[]');
 test('Session routing reserves the nearest live scope before checking broker availability', () => {
@@ -100,7 +112,7 @@ async function hostFixture(t, install) {
         ...sessionOnly ? {} : { stateDir: path.join(f.root, 'state') } }) };
     let handle;
     const fiber = scope.plugin({ name: 'relay-host-regression', apply(child) {
-      handle = applyRelayHost(child, config, { deps: { AppServerClient, Controller } });
+      handle = applyRelayHost(child, config, { deps: { AppServerClient, Controller, processIdentity } });
       if (persistence) handle.broker.storeOptions.recordApi = persistence.recordApi;
     } });
     await fiber.await();
@@ -164,7 +176,8 @@ for (const install of installs) {
       Object.assign(state, { threadId, durableBound: true, loadedFromStore: true, phase: 'uncertain',
         lastTurnId: previousTurnId, turnsOnThread: previousTurnId ? 1 : 0, processedIds: new Set(['pending-input']),
         inflightOp: { kind: 'start', clientId: 'pending-client', text: 'pending ancestor instruction',
-          messageIds: ['pending-input'], expectedPrevTurnId: previousTurnId, expectedTurnId: null, startedAt: Date.now() } });
+          messageIds: ['pending-input'], expectedPrevTurnId: previousTurnId, expectedTurnId: null,
+          startedAt: Date.now(), serverProcess: retiredServerProcess } });
       await scoped.broker.persistDurable(state);
       await scoped.broker.store.appendChain;
       let retire;
@@ -218,7 +231,8 @@ for (const install of installs) {
       Object.assign(state, { threadId, durableBound: true, loadedFromStore: true, phase: 'uncertain',
         lastTurnId: 'previous-turn', turnsOnThread: 1, processedIds: new Set(['pending-input']),
         inflightOp: { kind: 'start', clientId: 'pending-client', text: 'pending handoff instruction',
-          messageIds: ['pending-input'], expectedPrevTurnId: 'previous-turn', expectedTurnId: null, startedAt: Date.now() } });
+          messageIds: ['pending-input'], expectedPrevTurnId: 'previous-turn', expectedTurnId: null,
+          startedAt: Date.now(), serverProcess: retiredServerProcess } });
       await old.broker.persistDurable(state);
       await old.broker.store.appendChain;
       let retire;

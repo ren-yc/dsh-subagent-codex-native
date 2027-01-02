@@ -43,9 +43,30 @@ function relayConfig(f, relay, overrides = {}) {
     workspaceRoots: [f.cwd], workerEnv: f.workerEnv, sandbox: 'workspace-write',
     relay: { enabled: true, ...relay }, ...overrides };
 }
+// Most broker tests use synthetic clients; avoid paying a real OS probe per
+// spawned mock app-server while still tracking process disappearance.
+const testProcessIdentity = {
+  async captureProcessIdentity(pid) {
+    return { pid, platform: 'linux', startTime: String(pid) };
+  },
+  async inspectProcessIdentity(identity) {
+    if (!identity || identity.platform !== 'linux' || identity.startTime !== String(identity.pid)) return 'unknown';
+    try {
+      process.kill(identity.pid, 0);
+      return 'alive';
+    } catch (error) {
+      return error?.code === 'ESRCH' ? 'gone' : 'unknown';
+    }
+  },
+};
 function relayBroker(config, options = {}) {
-  return new RelayBroker({ config, baseConfig: config,
-    deps: { AppServerClient: internal.AppServerClient, Controller: internal.Controller }, ...options });
+  const deps = {
+    AppServerClient: internal.AppServerClient,
+    Controller: internal.Controller,
+    processIdentity: testProcessIdentity,
+    ...(options.deps || {}),
+  };
+  return new RelayBroker({ config, baseConfig: config, ...options, deps });
 }
 function userMsg(id, text) {
   return { id, role: 'user', source: { kind: 'agent-message' }, content: [{ type: 'text', text }] };
@@ -157,4 +178,4 @@ function harness(t, { aux, config: overrides = {} } = {}) {
   };
 }
 module.exports = { ...internal, source, sourcePath, plain, delay, until, fixture, context, auxiliary, harness,
-  relayHeader, relayConfig, relayBroker, userMsg, writeControl, readTranscript, withCodexHome, collect };
+  relayHeader, relayConfig, relayBroker, testProcessIdentity, userMsg, writeControl, readTranscript, withCodexHome, collect };
