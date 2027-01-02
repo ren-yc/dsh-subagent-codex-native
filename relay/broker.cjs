@@ -1129,6 +1129,7 @@ class RelayBroker {
     let durableGuard;
     const policyGuard = this.policy.threadSendGuard(state, snapshot, generation, signal);
     let submissionProc;
+    let startSendAdmitted = false;
     const sendGuard = (method, params) => {
       policyGuard(method, params);
       if (method === 'turn/start') {
@@ -1155,6 +1156,7 @@ class RelayBroker {
       state.finalText = null;
       state.finalTurnId = null;
       state.authority = undefined;
+      if (method === 'turn/start') startSendAdmitted = true;
     };
     const text = pending.map((p) => p.text).join('\n\n');
     const ids = pending.map((p, i) => p.id || `anon-${i}-${state.processedCount}`);
@@ -1215,13 +1217,19 @@ class RelayBroker {
       }, { agent: exec?.agent });
     } catch (err) {
       this.assertLifecycle(epoch);
-      // Retain transport evidence even if cancellation fences this generation.
-      const transport = state.inflightTransport || { client: runtime.client, generation: err?.turnRpcGeneration };
-      state.inflightTransport = err?.turnRpcSent === true && transportMayStillReceive(runtime, transport)
-        ? transport : undefined;
+      if (!startSendAdmitted) {
+        // The send guard never completed, so cancellation cannot leave a
+        // fictitious submission even when the controller marks the RPC sent.
+        this.clearInflightOp(state);
+      } else {
+        // Retain transport evidence even if cancellation fences this generation.
+        const transport = state.inflightTransport || { client: runtime.client, generation: err?.turnRpcGeneration };
+        state.inflightTransport = err?.turnRpcSent === true && transportMayStillReceive(runtime, transport)
+          ? transport : undefined;
+      }
       this.assertGeneration(state, generation, turnSignal);
       state.startAdmission = undefined;
-      const cls = classifyRpcFailure(err, turnSignal, 'start');
+      const cls = startSendAdmitted ? classifyRpcFailure(err, turnSignal, 'start') : 'rejected';
       if (cls === 'confirmed-start') {
         turnId = err.turnId;
         this.clearInflightOp(state);

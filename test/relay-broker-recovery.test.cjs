@@ -3,6 +3,165 @@ require('./guard.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { RelayBroker } = require('../relay/broker.cjs');
+const { AppServerClient, Controller, relayHeader, userMsg } = require('./helpers.cjs');
+
+function startFixture(t) {
+  const cwd = process.cwd();
+  const header = relayHeader('cancel-start-child', cwd);
+  const messages = [userMsg('stopped-input', 'cancel this instruction')];
+  const session = { id: header.id, header, deriveMessages: () => messages };
+  const agent = { id: header.id, session, ctx: { get() {} } };
+  const config = { workspaceRoots: [cwd], sandbox: 'workspace-write', relay: {} };
+  const broker = new RelayBroker({ config, ctx: { get(name) {
+    if (name === 'sessions') return { get: () => session };
+    if (name === 'agents') return { get: () => agent };
+  } }, deps: { processIdentity: {
+    async captureProcessIdentity(pid) { return { pid, platform: 'linux', startTime: '456' }; },
+    async inspectProcessIdentity() { return 'alive'; },
+  } } });
+  const snapshots = [];
+  broker.store.persist = async (state) => { snapshots.push(broker.serializableState(state)); };
+  broker.store.persistCancelledInputs = async () => true;
+  broker.store.captureDurableGuard = () => () => {};
+  const calls = [];
+  const turns = [];
+  const client = {
+    generation: 1, proc: { pid: 123, exitCode: null, signalCode: null },
+    onEvent() { return () => {}; },
+    async ensureStarted() {},
+    call: AppServerClient.prototype.call,
+    async rawRequest(method, params) {
+      calls.push({ method, params });
+      if (method === 'thread/turns/list') return { data: turns, itemsView: 'full' };
+      if (method === 'turn/interrupt') return {};
+      assert.equal(method, 'turn/start');
+      const turn = { id: 'fresh-turn', status: 'completed', items: [
+        { id: 'user-item', type: 'userMessage', clientId: params.clientUserMessageId },
+        { id: 'answer-item', type: 'agentMessage', text: 'fresh answer' },
+      ] };
+      turns.unshift(turn);
+      controller.onEvent({ method: 'turn/started', params: { threadId: params.threadId, turn } });
+      controller.recordItems(params.threadId, turn.id, turn.items, 'completed');
+      controller.onEvent({ method: 'turn/completed', params: { threadId: params.threadId, turn } });
+      return { turn };
+    },
+  };
+  const controller = new Controller({ config, client });
+  const state = broker.ensureSession(header.id);
+  Object.assign(state, { threadId: 'bound-thread', loadedFromStore: true, durableBound: true,
+    runtime: { client, controller, dispose() { controller.dispose(); client.proc.exitCode = 0; } } });
+  Object.assign(controller.ensureState(state.threadId, true), { cwd, cwdKnown: true, loaded: true, loadedGen: 1 });
+  t.after(() => broker.dispose());
+  const step = () => broker.step({ sessionId: header.id, messages, exec: { agent } });
+  return { broker, state, messages, client, controller, calls, snapshots, step };
+}
+
+test('Stop before the start send guard clears intent and permits only fresh input on the same thread', async (t) => {
+  for (const pauseAt of ['active-turn lookup', 'client startup', 'after send guard']) {
+    await t.test(pauseAt, async (st) => {
+      const { broker, state, messages, client, controller, calls, snapshots, step } = startFixture(st);
+      let entered, release;
+      const paused = new Promise((resolve) => { entered = resolve; });
+      const gate = new Promise((resolve) => { release = resolve; });
+      st.after(release);
+      let startError;
+      const start = controller.startTurnForThread.bind(controller);
+      controller.startTurnForThread = async (...args) => {
+        if (pauseAt === 'active-turn lookup') controller.threads.get(state.threadId).status = 'inProgress';
+        try { return await start(...args); }
+        catch (err) { startError = err; throw err; }
+      };
+      if (pauseAt === 'active-turn lookup') {
+        const latest = controller.getServerLatestTurn.bind(controller);
+        controller.getServerLatestTurn = async (...args) => {
+          controller.getServerLatestTurn = latest;
+          entered();
+          await gate;
+          return latest(...args);
+        };
+      } else {
+        const call = client.call;
+        client.call = function(method, ...args) {
+          if (method === 'turn/start') {
+            client.call = call;
+            const hook = pauseAt === 'client startup' ? 'ensureStarted' : 'rawRequest';
+            const request = client[hook].bind(client);
+            client[hook] = async (...args) => {
+              client[hook] = request;
+              entered();
+              await gate;
+              if (pauseAt === 'after send guard') throw state.turnAbortCtrl.signal.reason;
+              return request(...args);
+            };
+          }
+          return call.call(this, method, ...args);
+        };
+      }
+      const running = step();
+      await paused;
+      const op = state.inflightOp;
+      assert.equal(op.kind, 'start');
+      const stopping = broker.abortChild(state.sessionId, 'Stop during turn start');
+      release();
+      const result = await running;
+      const stopped = await stopping;
+      controller.startTurnForThread = start;
+      if (pauseAt === 'after send guard') {
+        assert.equal(result.status, 'uncertain');
+        assert.equal(state.inflightOp, op, 'a possibly sent start remains recorded');
+        assert.equal(state.inflightTransport.proc, client.proc);
+        assert.equal(state.cancelledInputIds.has('stopped-input'), true);
+        assert.equal(state.processedIds.has('stopped-input'), true);
+        messages.push(userMsg('fresh-input', 'fresh instruction'));
+        assert.equal((await step()).status, 'uncertain', 'live transport still blocks a replacement start');
+        return;
+      }
+      assert.equal(startError?.turnRpcSent, pauseAt === 'client startup' ? true : undefined);
+      assert.equal(result.status, 'aborted');
+      assert.equal(stopped.status, 'aborted');
+      assert.equal(state.inflightOp, undefined);
+      assert.equal(state.inflightTransport, undefined);
+      assert.equal(state.startAdmission, undefined);
+      assert.equal(state.interruptPending, false);
+      assert.equal(snapshots.at(-1).inflightOp, undefined, 'Stop persists the cleared intent');
+      assert.deepEqual([...state.cancelledInputIds], ['stopped-input']);
+      assert.equal(state.processedIds.has('stopped-input'), true);
+      assert.equal(calls.filter((call) => call.method === 'turn/start').length, 0);
+      assert.equal((await step()).status, 'aborted', 'polling cannot revive the cancelled input');
+      messages.push(userMsg('fresh-input', 'fresh instruction'));
+      const continued = await step();
+      assert.equal(continued.status, 'completed');
+      assert.equal(continued.threadId, 'bound-thread');
+      assert.equal(continued.text, 'fresh answer');
+      assert.deepEqual(calls.filter((call) => call.method === 'turn/start').map((call) => call.params.input[0].text), ['fresh instruction']);
+      assert.equal(state.cancelledInputIds.size, 0);
+      assert.equal(state.processedIds.has('stopped-input'), true);
+      assert.equal(state.processedIds.has('fresh-input'), true);
+      assert.equal(state.inflightOp, undefined);
+      assert.equal((await step()).status, 'completed');
+      assert.equal(calls.filter((call) => call.method === 'turn/start').length, 1);
+    });
+  }
+});
+
+test('Stop inside a rejecting send guard does not admit the start', async (t) => {
+  const { broker, state, messages, calls, step } = startFixture(t);
+  let stopping;
+  broker.store.captureDurableGuard = () => () => {
+    stopping = broker.abortChild(state.sessionId, 'Stop before send guard completes');
+    throw new Error('submission durability guard rejected');
+  };
+  assert.equal((await step()).status, 'aborted');
+  assert.equal((await stopping).status, 'aborted');
+  assert.equal(state.inflightOp, undefined);
+  assert.equal(state.inflightTransport, undefined);
+  assert.equal(state.cancelledInputIds.has('stopped-input'), true);
+  assert.equal(calls.filter((call) => call.method === 'turn/start').length, 0);
+  broker.store.captureDurableGuard = () => () => {};
+  messages.push(userMsg('fresh-input', 'fresh instruction'));
+  assert.equal((await step()).status, 'completed');
+  assert.deepEqual(calls.filter((call) => call.method === 'turn/start').map((call) => call.params.input[0].text), ['fresh instruction']);
+});
 
 function recoveryFixture(t) {
   const control = { inspection: 'gone', historyAvailable: false, turns: [] };
