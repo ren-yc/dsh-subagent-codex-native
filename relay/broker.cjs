@@ -39,6 +39,13 @@ function transportMayStillReceive(runtime, transport) {
   return Boolean(proc && proc.exitCode === null && proc.signalCode == null);
 }
 
+function pendingProcessKey(op) {
+  if (op?.kind !== 'start' || !defaultProcessIdentity.validIdentity(op.serverProcess)) return undefined;
+  const identity = op.serverProcess;
+  return JSON.stringify([op.clientId, op.messageIds, op.startedAt,
+    identity.pid, identity.platform, identity.startTime, identity.startTimeKind]);
+}
+
 class RetirementTracker {
   constructor() {
     this.bySession = new Map();
@@ -274,6 +281,7 @@ class RelayBroker {
       processedCount: 0,
       inflightOp: undefined,
       inflightTransport: undefined, // Live process evidence; never persisted.
+      inflightProcessExit: undefined, // Exact persisted receiver's exit proof; never persisted.
       abortRequested: false,
       generation: 0,
       loadedFromStore: false,
@@ -313,8 +321,7 @@ class RelayBroker {
       throw new Error('codex-native-relay: persisted threadId conflicts with the previous Host binding');
     }
     if (state.reloadAfterHandoff) {
-      state.inflightOp = loaded.inflightOp;
-      state.inflightTransport = undefined;
+      this.setInflightOp(state, loaded.inflightOp);
       state.lastTurnId = loaded.lastTurnId || null;
       state.activeTurnId = null;
       state.turnsOnThread = loaded.turnsOnThread || 0;
@@ -331,8 +338,7 @@ class RelayBroker {
     state.policyStopPending = Boolean(loaded.policyStopPending);
     state.processedCount = loaded.processedCount || 0;
     if (!state.inflightOp && loaded.inflightOp) {
-      state.inflightOp = loaded.inflightOp;
-      state.inflightTransport = undefined;
+      this.setInflightOp(state, loaded.inflightOp);
     }
     state.finalText = loaded.finalText ?? null;
     state.finalTurnId = loaded.finalTurnId ?? null;
@@ -488,9 +494,14 @@ class RelayBroker {
     for (const id of ids) if (id) state.processedIds.delete(id);
   }
 
-  clearInflightOp(state) {
-    state.inflightOp = undefined;
+  setInflightOp(state, op) {
+    state.inflightOp = op;
     state.inflightTransport = undefined;
+    state.inflightProcessExit = undefined;
+  }
+
+  clearInflightOp(state) {
+    this.setInflightOp(state, undefined);
   }
 
   trackRetirement(retirement) {
@@ -533,16 +544,25 @@ class RelayBroker {
     throw new Error('codex-native-relay: app-server process changed while recording submission identity');
   }
 
-  async serverProcessMayStillReceive(op) {
+  async serverProcessMayStillReceive(state) {
+    const op = state.inflightOp;
+    const key = pendingProcessKey(op);
+    if (state.inflightProcessExit !== key) state.inflightProcessExit = undefined;
     if (op?.kind !== 'start') return false;
     // Legacy intents may omit identity. Positive history can still confirm
     // them, but absence of identity is never proof that their receiver exited.
-    if (!op.serverProcess) return true;
+    if (!key) return true;
+    const epoch = this.lifecycleEpoch;
+    let status;
     try {
-      return await this.processIdentity.inspectProcessIdentity(op.serverProcess) !== 'gone';
-    } catch {
-      return true;
-    }
+      status = await this.processIdentity.inspectProcessIdentity(op.serverProcess);
+    } catch {}
+    if (state.inflightOp !== op || pendingProcessKey(op) !== key
+      || this.disposed || this.suspended || this.lifecycleEpoch !== epoch) return true;
+    // A later inconclusive probe cannot revoke positive exit evidence for the
+    // same intent. A positive live result still blocks negative history proof.
+    if (status === 'gone') state.inflightProcessExit = key;
+    return status === 'alive' || state.inflightProcessExit !== key;
   }
 
   retireRuntime(state) {
@@ -612,6 +632,7 @@ class RelayBroker {
       state.reloadAfterHandoff = true;
       state.startAdmission = undefined;
       state.inflightTransport = undefined;
+      state.inflightProcessExit = undefined;
       try { state.turnAbortCtrl?.abort(this.suspensionError()); } catch {}
       // Stop admission belongs to the retiring lifecycle. Keep historical
       // cancellation ids; hydration reloads the latest durable stop intent.
@@ -1021,7 +1042,7 @@ class RelayBroker {
       const proc = state.inflightTransport?.proc;
       const observedExit = proc && (proc.exitCode != null || proc.signalCode != null);
       const persistedPending = op.kind === 'start' && !liveTransport && !retiredPending && !observedExit
-        ? await this.serverProcessMayStillReceive(op) : false;
+        ? await this.serverProcessMayStillReceive(state) : false;
       const mayStillReceive = op.kind === 'start' && (liveTransport || retiredPending || persistedPending);
       // Keep exact exit evidence while incomplete history still leaves the op
       // unresolved, especially for legacy intents with no persisted identity.
@@ -1145,8 +1166,7 @@ class RelayBroker {
     submissionProc = capturedProc;
 
     // Persist submission intent BEFORE RPC (write-ahead).
-    state.inflightTransport = undefined;
-    state.inflightOp = {
+    this.setInflightOp(state, {
       kind: 'start',
       clientId,
       text,
@@ -1155,7 +1175,7 @@ class RelayBroker {
       expectedTurnId: null,
       startedAt: Date.now(),
       serverProcess,
-    };
+    });
     this.markIdsProcessed(state, ids);
     state.phase = 'running';
     state.turnAbortCtrl = new AbortController();
@@ -1224,7 +1244,7 @@ class RelayBroker {
       // Ambiguous failure: reconcile immediately before deciding anything.
       const transportAlive = transportMayStillReceive(runtime, state.inflightTransport)
         || this.retiredTransportPending(state.sessionId);
-      const persistedAlive = transportAlive ? false : await this.serverProcessMayStillReceive(state.inflightOp);
+      const persistedAlive = transportAlive ? false : await this.serverProcessMayStillReceive(state);
       const rec = await reconcileInflightOp(runtime, state.threadId, state.inflightOp, {
         cwd, signal: null, mayStillReceive: transportAlive || persistedAlive,
       });
@@ -1299,15 +1319,14 @@ class RelayBroker {
     const ids = pending.map((p, i) => p.id || `anon-steer-${i}-${state.processedCount}`);
     const clientId = batchIdOf(ids, 'steer');
 
-    state.inflightTransport = undefined;
-    state.inflightOp = {
+    this.setInflightOp(state, {
       kind: 'steer',
       clientId,
       text,
       messageIds: ids,
       expectedTurnId: targetTurnId,
       startedAt: Date.now(),
-    };
+    });
     this.markIdsProcessed(state, ids);
     state.turnAbortCtrl = new AbortController();
     const turnSignal = signal
@@ -2040,6 +2059,7 @@ class RelayBroker {
       state.abortRequested = true;
       state.authority = undefined;
       state.inflightTransport = undefined;
+      state.inflightProcessExit = undefined;
       state.generation = (state.generation || 0) + 1;
       try { state.turnAbortCtrl?.abort(new Error('broker disposed')); } catch {}
       this.wakeAll(state);
