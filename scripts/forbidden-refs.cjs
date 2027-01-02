@@ -86,10 +86,14 @@ function extractJsComments(source) {
   let mode = 'code';
   const parenStack = [];
   const braceStack = [];
+  const classHeads = [];
+  let bracketDepth = 0;
   let lastSig = '';
   let lastWord = '';
+  let lastTokenLine = 1;
   let afterCloseParen = false;
   let statementStart = true;
+  let labelCandidate = false;
   let pendingFunction;
   let functionBody;
   const flush = () => {
@@ -98,19 +102,27 @@ function extractJsComments(source) {
   };
   const isIdentStart = (ch) => /[A-Za-z_$]/.test(ch);
   const isIdentPart = (ch) => /[A-Za-z0-9_$]/.test(ch);
+  const currentClassHead = () => {
+    const head = classHeads.at(-1);
+    return head && head.parens === parenStack.length && head.braces === braceStack.length
+      && head.brackets === bracketDepth ? head : undefined;
+  };
   const canStartRegex = () => {
     if (!lastSig) return true;
     if (lastSig === '${' || lastSig === '=>' || '([{,:;=!&|?+-*%^~<>'.includes(lastSig)) return true;
     if (afterCloseParen) return true;
     if (lastSig === '}' || lastSig === ')' || lastSig === ']') return false;
+    if (lastWord === 'extends' && currentClassHead()?.stage === 'heritage') return true;
     return Boolean(lastWord) && ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'new', 'yield', 'await', 'else', 'do'].includes(lastWord);
   };
   const noteSig = (ch, word = '') => {
     afterCloseParen = false;
     statementStart = false;
+    labelCandidate = false;
     functionBody = undefined;
     lastSig = ch;
     lastWord = word;
+    lastTokenLine = line;
   };
   const skipQuoted = (quote) => {
     index += 1;
@@ -233,6 +245,16 @@ function extractJsComments(source) {
         index += 2;
         continue;
       }
+      if (/\s/.test(ch)) {
+        if (ch === '\n') line += 1;
+        index += 1;
+        continue;
+      }
+      // A newline can terminate a string statement, including a directive.
+      // Continuation operators still reset context before any later block.
+      if (line > lastTokenLine && (lastSig === '"' || lastSig === "'")) statementStart = true;
+      const head = currentClassHead();
+      if (head && head.stage !== 'heritage' && ch !== '{' && !isIdentStart(ch)) classHeads.pop();
       if (ch === '"' || ch === "'" || ch === '`') {
         if (ch === '`') {
           index += 1;
@@ -273,10 +295,14 @@ function extractJsComments(source) {
       if (ch === '{') {
         // A block begins statements, while an object or interpolation begins
         // expressions. Preserve that distinction across balanced delimiters.
-        const block = statementStart || lastSig === ')' || lastSig === '=>';
-        braceStack.push({ block, expression: functionBody?.expression });
+        const classHead = currentClassHead();
+        if (classHead) classHeads.pop();
+        const block = Boolean(classHead) || statementStart || lastSig === ')' || lastSig === '=>'
+          || (lastWord === 'static' && braceStack.at(-1)?.classBody);
+        braceStack.push({ block, classBody: Boolean(classHead),
+          expression: classHead ? classHead.expression : functionBody?.expression });
         noteSig(ch);
-        statementStart = block;
+        statementStart = block && !classHead;
         index += 1;
         continue;
       }
@@ -291,23 +317,27 @@ function extractJsComments(source) {
         index += 1;
         continue;
       }
-      if (ch === '\n') {
-        line += 1;
-        index += 1;
-        continue;
-      }
-      if (/\s/.test(ch)) {
-        index += 1;
-        continue;
-      }
       if (isIdentStart(ch)) {
         const atStatementStart = statementStart;
+        const property = lastSig === '.';
         const start = index;
         index += 1;
         while (index < source.length && isIdentPart(source[index])) index += 1;
         lastWord = source.slice(start, index);
+        if (head && head.stage !== 'heritage') {
+          if (lastWord === 'extends') head.stage = 'heritage';
+          else if (head.stage === 'name') head.stage = 'body';
+          else classHeads.pop();
+        }
+        if (lastWord === 'class' && !property) {
+          // Heritage expressions can contain nested classes and delimiters;
+          // only a brace at this header's own depth opens its class body.
+          classHeads.push({ stage: 'name', expression: !atStatementStart,
+            parens: parenStack.length, braces: braceStack.length, brackets: bracketDepth });
+        }
         if (lastWord === 'function') pendingFunction = { expression: !atStatementStart };
         noteSig(source[index - 1], lastWord);
+        labelCandidate = atStatementStart;
         if (['else', 'do', 'try', 'finally', 'catch'].includes(lastWord)) statementStart = true;
         if (['async', 'export', 'default'].includes(lastWord)) statementStart = atStatementStart;
         continue;
@@ -323,8 +353,11 @@ function extractJsComments(source) {
         noteSig('=>');
         continue;
       }
+      const label = ch === ':' && labelCandidate;
       noteSig(ch);
-      if (ch === ';') statementStart = true;
+      if (ch === '[') bracketDepth += 1;
+      if (ch === ']') bracketDepth -= 1;
+      if (ch === ';' || label) statementStart = true;
       index += 1;
       continue;
     }

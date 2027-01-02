@@ -114,3 +114,92 @@ test('forbidden-refs distinguishes expression division and literal comment marke
     assert.equal(scanner.scanSource('x.cjs', source).length, 0, source);
   }
 });
+
+function assertRegexBoundary(prefix, ending = '') {
+  const commentLikeRegex = `/[//${sampleCode}]/.test(value);`;
+  const cases = [
+    [`/"/.test(value); // ${sampleCode}`, 1],
+    [commentLikeRegex, 0],
+    [`${commentLikeRegex} // ${sampleCode}`, 1],
+    [`${commentLikeRegex} /* ${sampleCode} */`, 1],
+  ];
+  for (const separator of [' ', '\n', '; ', ';\n', '\n;\n']) {
+    for (const [tail, count] of cases) {
+      const source = `${prefix}${separator}${tail}\n${ending}`;
+      assert.doesNotThrow(() => new vm.Script(source), source);
+      const hits = scanner.scanSource('x.cjs', source);
+      assert.equal(hits.length, count, source);
+      if (count) {
+        assert.equal(hits[0].text, sampleCode, source);
+        assert.equal(hits[0].line, source.split('\n').findIndex((line) => line.includes(tail)) + 1, source);
+      }
+    }
+  }
+}
+
+test('forbidden-refs distinguishes class declaration boundaries from regex contents', () => {
+  for (const prefix of [
+    'class C {}',
+    'class C extends Base {}',
+    'class C extends mixin({}) {}',
+    'class C extends registry[{}] {}',
+    'class C extends class {} {}',
+    'class C extends /"/.constructor {}',
+    `class C extends /[//${sampleCode}]/.constructor {}`,
+    'class C { method() {} }',
+    'class /* header */ C /* body */ {}',
+  ]) assertRegexBoundary(prefix);
+  assertRegexBoundary('function f() { class C {}', '}');
+  assertRegexBoundary('class Outer { static { class C {}', '} }');
+});
+
+test('forbidden-refs recognizes labeled statement blocks without scanning regex contents', () => {
+  for (const prefix of [
+    'label: {}',
+    'label: outer: {}',
+    'label:\n{}',
+    'label: { inner: {} }',
+    'label /* name */ : /* body */ {}',
+    'if (ok) label: {}',
+  ]) assertRegexBoundary(prefix);
+  assertRegexBoundary('function f() { label: {}', '}');
+});
+
+test('forbidden-refs handles directive prologues before statement blocks and declarations', () => {
+  for (const directive of [
+    "'use strict'\n",
+    '"use strict"; ',
+    "'use strict';\n",
+    "'use strict' /* newline\n */",
+    "'use strict' // directive\n",
+    "'use strict'\n'use custom'\n",
+  ]) {
+    assertRegexBoundary(`${directive}{}`);
+    assertRegexBoundary(`${directive}label: {}`);
+    assertRegexBoundary(`${directive}class C {}`);
+    assertRegexBoundary(`function f() { ${directive}{}`, '}');
+  }
+});
+
+test('forbidden-refs preserves division after class expressions and object property values', () => {
+  for (const expression of [
+    'class {}',
+    'class C extends Base {}',
+    'class extends mixin({}) {}',
+    'class extends registry[{}] {}',
+    'class extends class {} {}',
+    'class extends /"/.constructor {}',
+    `class extends /[//${sampleCode}]/.constructor {}`,
+    '{ label: {} }',
+    '{ class: {} }',
+    '{ class() {} }',
+    '{ class: value, nested: {} }',
+    'condition ? value : {}',
+  ]) {
+    for (const comment of ['', ` // ${sampleCode}`]) {
+      const source = `const result = ${expression} / divisor / 2;${comment}`;
+      assert.doesNotThrow(() => new vm.Script(source), source);
+      assert.equal(scanner.scanSource('x.cjs', source).length, comment ? 1 : 0, source);
+    }
+  }
+});
