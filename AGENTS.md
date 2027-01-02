@@ -50,7 +50,7 @@ node scripts/install-hooks.cjs
 - 典型形态包括：大写字母码加数字的条目号、中文方括号包裹的编号、归因词后跟编号、章节符号后跟数字、本地计划文件名等。
 - 替代写法：写清原因、失败模式与仓库内可搜索的回归位置（测试函数名、用例名或文件名）。
 - 确需保留某个编号时，在同一行写 `allow-plan-ref` 并说明理由。
-- 扫描器为 `scripts/forbidden-refs.cjs`：默认扫描暂存区，`--tree` 扫描全量跟踪文件，`--message-file` 扫描提交信息；退出码 0 表示干净，1 表示命中，2 表示扫描未执行并应拒绝放行。
+- 扫描器为 `scripts/forbidden-refs.cjs`：默认扫描暂存区，`--tree` 扫描全量跟踪文件，`--message-file` 扫描提交信息；退出码 0 表示干净，1 表示命中，2 表示扫描未执行并应拒绝放行。提交信息按 Git 的 `core.commentChar`/`core.commentString` 与 `commit.cleanup`/`GIT_EDITOR=:` 语义清理；普通标识符 `of` 仅在 `for (... of ...)` 头部按关键字处理。`core.commentChar=auto` 的模板前缀推断仅为普通输入的保守启发式；若生成注释被删除且正文完整仿写模板签名，仅凭消息文本无法区分，需要无歧义清理时应显式配置注释前缀。
 - 扫描面：`.cjs`、`.js`、`.mjs` 的注释，`.md` 的正文（跳过围栏代码块），`.yml`、`.yaml`、`.toml`、`.ps1`、`.sh` 与 `.editorconfig` 的注释行，以及提交信息。
 
 ### 临时文件与一次性产物
