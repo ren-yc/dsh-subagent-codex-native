@@ -7,6 +7,14 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const scanner = require('../scripts/forbidden-refs.cjs');
 const sampleCode = ['M', '0'].join('');
+const supportsAwaitUsing = (() => {
+  try {
+    new vm.Script('async function f() { for (await using x of y) {} }');
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 test('forbidden-refs detects entry codes in comments and commit messages', () => {
   assert.equal(scanner.scanCommitMessage(`feat: add ${sampleCode} adapter`).length, 1);
@@ -435,7 +443,9 @@ test('forbidden-refs treats of as a keyword only in for-of headers', () => {
     `for (const { item = function() { const value = 4; return value; } } of /[//${sampleCode}]/.source) {}\n`,
     `for (let of = 4; of / 2 > 1; of++) {}\n`,
   ]) {
-    assert.doesNotThrow(() => new vm.Script(body), body);
+    if (supportsAwaitUsing || !body.includes('await using')) {
+      assert.doesNotThrow(() => new vm.Script(body), body);
+    }
     assert.equal(scanner.scanSource('x.cjs', body).length, 0, body);
   }
   for (const withComment of [
@@ -452,7 +462,9 @@ test('forbidden-refs treats of as a keyword only in for-of headers', () => {
     `async function f() { for await (await using x of of / 2) {} } /* ${sampleCode} */\n`,
     `async function f() { for await (await using of of of / 2) {} } /* ${sampleCode} */\n`,
   ]) {
-    assert.doesNotThrow(() => new vm.Script(withComment), withComment);
+    if (supportsAwaitUsing || !withComment.includes('await using')) {
+      assert.doesNotThrow(() => new vm.Script(withComment), withComment);
+    }
     const hits = scanner.scanSource('x.cjs', withComment);
     assert.equal(hits.length, 1, withComment);
     assert.equal(hits[0].line, 1, withComment);
