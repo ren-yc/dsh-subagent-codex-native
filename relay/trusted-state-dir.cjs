@@ -76,6 +76,7 @@ class TrustedStateDirectory {
     this.workerEnv = Object.freeze({ ...workerEnv });
     this.slashTmp = slashTmp;
     this.directories = new Map();
+    this.pendingParentSyncs = new Set();
     this.files = new Map();
     this.assertLocation();
     this.ensureDirectory(this.root);
@@ -106,12 +107,21 @@ class TrustedStateDirectory {
         // is created separately and checked before it becomes an ancestor.
         this.assertKnownDirectories();
         fs.mkdirSync(current, { mode: 0o700 });
+        this.pendingParentSyncs.add(current);
         stat = fs.lstatSync(current, { bigint: true });
       }
       if (stat.isSymbolicLink() || !stat.isDirectory()) fail(`directory ancestor is a link or is not a directory: ${current}`);
       const known = this.directories.get(current);
       if (known && !sameFile(known, stat)) fail(`directory was replaced: ${current}`);
       this.directories.set(current, stat);
+      if (create && this.pendingParentSyncs.has(current)) {
+        // Retain both the directory identity and pending sync on I/O failure
+        // so a later write path verifies the existing directory before
+        // retrying. Read-only checks must not surface that sync error.
+        this.assertKnownDirectories();
+        syncDirectory(path.dirname(current));
+        this.pendingParentSyncs.delete(current);
+      }
     }
     this.assertKnownDirectories();
     return absolute;

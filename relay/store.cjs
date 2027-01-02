@@ -201,9 +201,11 @@ class RelayStateStore {
     this.trustedDirectory = stateDir ? new TrustedStateDirectory(stateDir, { workspaceRoots, workerEnv }) : null;
     if (previousDirectory && previousDirectory.root === this.trustedDirectory?.root) {
       previousDirectory.assertTrusted();
-      // Carry file identities only across the Host's serialized ownership handoff.
-      // The new directory validator retains this owner's workspace boundaries.
+      // Carry file identities and unfinished parent-directory syncs across the
+      // Host's serialized ownership handoff. The new directory validator
+      // retains this owner's workspace boundaries.
       this.trustedDirectory.files = new Map(previousDirectory.files);
+      this.trustedDirectory.pendingParentSyncs = new Set(previousDirectory.pendingParentSyncs);
     }
     this.stateDir = this.trustedDirectory?.root;
     this.ctx = ctx;

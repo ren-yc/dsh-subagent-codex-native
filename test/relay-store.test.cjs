@@ -510,6 +510,52 @@ test('corrupt cancellation snapshots and malformed Session cancellation records 
   }
 });
 
+test('a pending cancellation directory parent sync falls back to Session and survives Host replacement', async () => {
+  const f = fixture();
+  const stateDir = path.join(f.root, 'state');
+  const h = harness({ stateDir });
+  const cancellations = path.join(stateDir, 'cancellations');
+  const snapshot = path.join(cancellations, 'store-child.json');
+  const current = state({ cancelledInputIds: new Set(['cancelled']) });
+  const failure = Object.assign(new Error('parent directory sync failed'), { code: 'EIO' });
+  let failing = true;
+  let parentSyncs = 0;
+  const originalOpen = fs.openSync;
+  fs.openSync = function(p, ...rest) {
+    if (path.resolve(String(p)) === stateDir) {
+      parentSyncs += 1;
+      if (failing) throw failure;
+    }
+    return originalOpen.call(this, p, ...rest);
+  };
+  let replacement;
+  try {
+    // Snapshot durability fails, so the cancellation is carried by the Session mirror.
+    assert.equal(await h.store.persistCancelledInputs(current), true);
+    assert.equal(parentSyncs, 1);
+    assert.equal(fs.existsSync(snapshot), false);
+    assert.equal(h.events.filter((entry) => entry.type === CANCELLATION_RECORD_TYPE).length, 1);
+    // A later cancellation still reaches the Session fallback: read-only checks
+    // do not surface the pending parent-sync error.
+    assert.equal(await h.store.persistCancelledInputs(current), true);
+    assert.equal(parentSyncs, 2);
+    assert.equal(fs.existsSync(snapshot), false);
+    assert.equal(h.store.trustedDirectory.pendingParentSyncs.size, 1);
+    // Host handoff carries the unfinished parent sync to the replacement store.
+    replacement = newStore({ stateDir, ctx: h.ctx, recordApi: h.recordApi,
+      resolveSessionContext: h.resolveSessionContext, previousDirectory: h.store.trustedDirectory });
+    assert.equal(replacement.trustedDirectory.pendingParentSyncs.size, 1);
+    failing = false;
+    assert.equal(await replacement.persistCancelledInputs(state({ cancelledInputIds: new Set(['cancelled']) })), true);
+    assert.equal(parentSyncs, 3);
+    assert.equal(replacement.trustedDirectory.pendingParentSyncs.size, 0);
+    assert.deepEqual(JSON.parse(fs.readFileSync(snapshot, 'utf8')).cancelledInputIds, ['cancelled']);
+  } finally {
+    fs.openSync = originalOpen;
+  }
+  await Promise.all([h.store.cancellationAppendChain, replacement?.cancellationAppendChain]);
+});
+
 test('hydration cannot discard a cancellation saved while Session history is being read', async () => {
   const f = fixture();
   const stateDir = path.join(f.root, 'state');
