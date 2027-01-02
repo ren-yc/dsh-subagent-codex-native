@@ -259,6 +259,7 @@ function extractJsComments(source) {
       // A newline can terminate a string statement, including a directive.
       // Continuation operators still reset context before any later block.
       if (line > lastTokenLine && (lastSig === '"' || lastSig === "'")) statementStart = true;
+      if (ch !== '(' && !isIdentStart(ch)) pendingFor = false;
       const head = currentClassHead();
       if (head && head.stage !== 'heritage' && ch !== '{' && !isIdentStart(ch)) classHeads.pop();
       if (ch === '"' || ch === "'" || ch === '`') {
@@ -332,6 +333,7 @@ function extractJsComments(source) {
         const atStatementStart = statementStart;
         const property = lastSig === '.' || lastSig === '?.';
         const previousSig = lastSig;
+        const previousWord = lastWord;
         const previousAfterCloseParen = afterCloseParen;
         const previousWordValue = lastWordValue;
         const start = index;
@@ -353,13 +355,23 @@ function extractJsComments(source) {
         if (word === 'function' && !property) pendingFunction = { expression: !atStatementStart };
         noteSig(source[index - 1], property ? '' : word);
         const header = parenStack.at(-1);
-        const previousCanEndValue = Boolean(previousWordValue) || previousAfterCloseParen
-          || ['"', "'", '`', '0', 'regex', ']', '}', ')'].includes(previousSig);
-        const ofKeyword = !property && word === 'of' && Boolean(header?.forHeader)
+        const inForHeader = Boolean(header?.forHeader)
           && header.braces === braceStack.length && header.brackets === bracketDepth
-          && !header.forSemicolon && previousCanEndValue;
+          && !header.forSemicolon;
+        // A bare `async` or `using` before `of` is the loop variable, as in
+        // `for (using of of / 2)`, not a declaration keyword.
+        const bareForVariable = inForHeader && !previousWordValue && word === 'of'
+          && (previousWord === 'async' || previousWord === 'using');
+        const previousCanEndValue = Boolean(previousWordValue) || previousAfterCloseParen
+          || bareForVariable
+          || ['"', "'", '`', '0', 'regex', ']', '}', ')'].includes(previousSig);
+        const ofKeyword = !property && word === 'of' && inForHeader && previousCanEndValue;
+        // The separator itself is never a declared loop variable, even after
+        // a declaration keyword such as `for (using of ...)`.
+        const forVariable = inForHeader && !previousWordValue && !ofKeyword
+          && ['const', 'let', 'var', 'using'].includes(previousWord);
         lastOfKeyword = ofKeyword;
-        lastWordValue = property || (word === 'of' ? !ofKeyword : !['const', 'let', 'var', 'using',
+        lastWordValue = property || forVariable || (word === 'of' ? !ofKeyword : !['const', 'let', 'var', 'using',
           'await', 'in', 'instanceof', 'return', 'throw', 'case', 'delete', 'void', 'typeof', 'new',
           'yield', 'else', 'do', 'for', 'if', 'while', 'with', 'switch', 'catch', 'try', 'finally',
           'function', 'class', 'extends', 'import', 'export', 'default', 'async'].includes(word));

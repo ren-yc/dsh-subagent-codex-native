@@ -394,7 +394,16 @@ test('forbidden-refs preserves division after prefix and postfix update expressi
 test('forbidden-refs treats of as a keyword only in for-of headers', () => {
   for (const body of [
     `for (const item of /[//${sampleCode}]/.source) {}\n`,
+    `for (const async of /[//${sampleCode}]/.source) {}\n`,
+    `for (const using of /[//${sampleCode}]/.source) {}\n`,
+    `for (let async of /[//${sampleCode}]/.source) {}\n`,
+    `for (let using of /[//${sampleCode}]/.source) {}\n`,
+    `for (var async of /[//${sampleCode}]/.source) {}\n`,
+    `for (var using of /[//${sampleCode}]/.source) {}\n`,
     `async function f() { for await (const item of /[//${sampleCode}]/.source) {} }\n`,
+    `async function f() { for await (const async of /[//${sampleCode}]/.source) {} }\n`,
+    `async function f() { for await (const using of /[//${sampleCode}]/.source) {} }\n`,
+    `for (using of /[//${sampleCode}]/.source) {}\n`,
     `async function f() { for await (const item of list) /[//${sampleCode}]/.test(item); }\n`,
     `for (const { item = function() { const value = 4; return value; } } of /[//${sampleCode}]/.source) {}\n`,
     `for (let of = 4; of / 2 > 1; of++) {}\n`,
@@ -405,6 +414,12 @@ test('forbidden-refs treats of as a keyword only in for-of headers', () => {
   for (const withComment of [
     `for (const item of list) { const value = item / 2; /* ${sampleCode} */ }\n`,
     `for (let of = 4; of / 2 > 1; of++) {} /* ${sampleCode} */\n`,
+    `for (const async of of / 2) {} /* ${sampleCode} */\n`,
+    `for (const using of of / 2) {} /* ${sampleCode} */\n`,
+    `for (using of of / 2) {} // ${sampleCode}\n`,
+    `for (using of of / 2) {} /* ${sampleCode} */\n`,
+    `async function f() { for await (async of of / 2) {} } // ${sampleCode}\n`,
+    `async function f() { for await (using of of / 2) {} } /* ${sampleCode} */\n`,
   ]) {
     assert.doesNotThrow(() => new vm.Script(withComment), withComment);
     const hits = scanner.scanSource('x.cjs', withComment);
@@ -484,6 +499,8 @@ test('forbidden-refs distinguishes expression division and literal comment marke
   const sources = [
     `const q = ({ value: 1 }) / 2; // ${sampleCode}\n`,
     `const q = { value: 1 } / 2; // ${sampleCode}\n`,
+    `const obj = { for: (x) / 2 }; // ${sampleCode}\n`,
+    `const obj = { for: (x) / 2 }; /* ${sampleCode} */\n`,
     `const q = function () {} / 2; // ${sampleCode}\n`,
     `const q = function named() {} / 2; // ${sampleCode}\n`,
     `const q = (() => {}) / 2; // ${sampleCode}\n`,
