@@ -76,4 +76,4 @@ node scripts/install-hooks.cjs
 - `index.cjs`：Host 插件入口、现有 Codex 工具与审批逻辑。
 - `relay/`：确定性 `LlmAdapter`、Host broker、relay preset 工具与常量。
 - `test/`：隔离测试；`scripts/`：测试与开发脚本。
-- 架构与行为以 `README.md`、`README.zh.md`、`CHANGELOG.md` 及源码注释为准；本文件只承载协作规则与命令。
+- 架构、组件边界与行为以 `docs/architecture.md`、`README.md`、`README.zh.md`、`CHANGELOG.md` 及源码注释为准；本文件只承载协作规则与命令。

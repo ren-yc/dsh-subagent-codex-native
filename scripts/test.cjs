@@ -70,7 +70,7 @@ function main() {
   };
   let status = 1;
   try {
-    for (const name of ['index.cjs', 'relay', 'test', 'scripts', 'package.json', 'package-lock.json', 'cordis.patch.yml', 'locale', 'icon.svg', 'README.md', 'README.zh.md', 'CHANGELOG.md', 'AGENTS.md', '.github', '.editorconfig', '.gitattributes', '.gitignore']) {
+    for (const name of ['index.cjs', 'relay', 'test', 'scripts', 'docs', 'package.json', 'package-lock.json', 'cordis.patch.yml', 'locale', 'icon.svg', 'README.md', 'README.zh.md', 'CHANGELOG.md', 'AGENTS.md', '.github', '.editorconfig', '.gitattributes', '.gitignore']) {
       const from = path.join(root, name);
       if (fs.existsSync(from)) fs.cpSync(from, path.join(suite, name), { recursive: true });
     }
