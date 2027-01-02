@@ -36,6 +36,7 @@ node scripts/install-hooks.cjs
 - 提交前检查 `git status --short` 与 `git ls-files --others --exclude-standard`，不得提交临时文件、日志、缓存或本地计划文件。
 - 新增功能或行为变化必须补充或更新测试；不要为了快速完成而跳过门禁，失败必须先修复。
 - 本地 Git 钩子由 `scripts/install-hooks.ps1` 或 `scripts/install-hooks.sh` 安装；钩子找不到 Node 时拒绝提交，不静默跳过。
+- 安装器只替换自己写入的钩子（含旧版正文）；遇到外来钩子默认拒绝覆盖，需显式传入 `--force`，替换前会保留带唯一后缀的备份。钩子目录的物理目标（含链接或联接点解析后）位于仓库 Git 目录之外时会给出共享目录警告。
 
 ### 提交信息
 

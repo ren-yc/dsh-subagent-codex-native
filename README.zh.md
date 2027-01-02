@@ -83,10 +83,10 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 
 - `list_agents`、`send_message`、`interrupt_agent` 以及原生完成通知均按普通本地 DSH 子代理工作；`subagent_codex` 与 relay 子代理进入 DSH 原生 catalog、UI 与控制工具。
 - Codex turn 运行期间，lead 新消息通过 `turn/steer`（携带 `expectedTurnId` 与 `clientUserMessageId`）注入当前 turn。若 turn 恰好在 steer 到达前完成，未投递的消息会立即在同一 Codex thread 上开启新 turn 补发，不会丢失。
-- RPC 超时或应答丢失绝不盲目重发：broker 按 `clientUserMessageId`（持久化在 Codex `paginated` 历史中）对照服务端 turn/item 历史对账。其他消息的相同文本不能证明本次已送达；历史查询失败或不完整时保持 `uncertain`。对账预算耗尽后结束当前 DSH 轮次并明确失败，同时保留未确认提交，供后续继续对账。
+- RPC 超时或应答丢失绝不盲目重发：broker 按 `clientUserMessageId`（持久化在 Codex `paginated` 历史中）对照服务端 turn/item 历史对账。其他消息的相同文本不能证明本次已送达；历史查询失败或不完整时保持 `uncertain`。若接收 `turn/start` 的 app-server 进程仍可能接受该请求，仅凭历史也不能证明未送达；必须在 handoff、重新加载及子作用域回退到祖先 Host 等路径确认进程已经退出，才能按历史重发。对账预算耗尽后结束当前 DSH 轮次并明确失败，同时保留未确认提交，供后续继续对账。
 - 取消（工具 signal abort、`interrupt_agent`、浏览器 Stop）会立即触发子代理代次栅栏并中断 Codex turn；取消后仍可在同一 Codex thread 上继续下发新任务。
 - relay 提问请求自动收到空响应（`{ answers: {} }`），不代选选项或编造人工答案。仅向当前存活请求、turn 和进程投递；投递失败会明确结束当前 relay 调用。直接工具的提问仍需通过 `codex_respond` 提供经校验的人工答案。
-- 线程绑定与已处理消息 id 同时保存在原子 `stateDir` 快照和子代理 DSH Session 的插件记录中，恢复时交叉核对。若两处 `threadId` 冲突，或绑定的 Codex rollout 缺失/损坏，会明确报错，绝不静默新建 thread 冒充续跑；每次执行与恢复后都重新校验权限沙箱。
+- 线程绑定与已处理消息 id 同时保存在原子 `stateDir` 快照和子代理 DSH Session 的插件记录中，恢复时交叉核对。若两处 `threadId` 冲突，或绑定的 Codex rollout 缺失/损坏，会明确报错，绝不静默新建 thread 冒充续跑；不完整或不受支持的快照记录同样按损坏明确失败，不回退为空游标或空绑定。每次执行与恢复后都重新校验权限沙箱。
 - 恢复采用最新完整输入状态并保留取消标记，保证明确未送达的消息仍可投递。Stop 会立即将输入 id 保存到独立取消账本，覆盖首次 Codex thread 绑定前、RPC 等待中及 child 锁等待中的场景；停止前已排队的调用也不能继续提交。账本使用 `stateDir/cancellations` 快照与可忽略的 Session 记录（`plugin:dsh-subagent-codex-native/relay-cancellation`）。任一路径完成持久化后，取消指令才具备冷恢复保证；持久化失败会明确报告。新提交必须先成功保存到持久化快照或已刷盘的 Session 记录；两条存储路径均失败时不发送请求。
 - 每次操作读取真实 child 当前的本机工作目录与沙箱策略。目录变化后沿同一 Codex thread 跟随新目录；目录变化或权限收紧时，先停止并确认旧任务结束再接纳新工作。策略中断保留尚未投递的新消息，不自动重放旧工作。策略解析失败会明确拒绝执行；策略或 child 生命周期变化会撤销待处理审批。权限放宽时，运行中的旧 turn 仍受入场权限上限约束。
 - 仅使用 Session 持久化时，必须经过 child 域公开持久化屏障，再按精确 seq、完整内容和唯一写入证明回读目标记录。普通 flush 监听器或内存 Session 本身不能授权提交。可信快照成功不等待挂起的 Session 镜像。
