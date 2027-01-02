@@ -614,6 +614,7 @@ class RelayBroker {
         resolve();
       };
       const onWake = () => {
+        if (settled || wakeTimer !== undefined) return;
         wakeTimer = setTimeout(finish, 50);
         wakeTimer.unref?.();
       };
@@ -622,6 +623,7 @@ class RelayBroker {
         try { controller.fireInterruptImmediate(state.threadId, turnId); } catch {}
         finish();
       };
+      // Session.seq and the watermark are exclusive ends: new events start here.
       let baselineSeq = state.inboxWatermarkSeq || 0;
       try {
         const session = this.sessionOf(state.sessionId);
@@ -635,7 +637,7 @@ class RelayBroker {
           let found = false;
           for (let i = events.length - 1; i >= 0; i -= 1) {
             const ev = events[i];
-            if (!ev || (Number(ev.seq) || 0) <= baselineSeq) break;
+            if (!ev || (Number(ev.seq) || 0) < baselineSeq) break;
             if (ev.type === 'agent/inbox/spliced'
               && (ev.data?.target === 'next-step' || ev.data?.target === 'next-turn')
               && Array.isArray(ev.data.inserted) && ev.data.inserted.length > 0) {
@@ -644,7 +646,8 @@ class RelayBroker {
             }
           }
           if (found) {
-            state.inboxWatermarkSeq = Number(session.seq) || baselineSeq;
+            baselineSeq = Number(session.seq) || baselineSeq;
+            state.inboxWatermarkSeq = baselineSeq;
             onWake();
           }
         } catch {}

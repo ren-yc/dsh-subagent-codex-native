@@ -30,13 +30,23 @@ class RelayHostRegistry {
     this.serviceContext = label && root.isolate ? root.isolate(SERVICE_NAME, label) : root;
   }
 
-  brokerForContext(ctx, candidates = this.activeBrokers()) {
+  slotForContext(ctx, includeRoot = true) {
     const chain = [...this.scopes.scopeChainOf(this.scopes.scopeOf(ctx)), undefined];
     for (const scope of chain) {
+      if (scope === undefined && !includeRoot) continue;
       const slot = this.slots.get(scope);
-      const owner = slot?.active && candidates.includes(slot.active.broker)
-        ? slot.active : slot?.owners.findLast((entry) => candidates.includes(entry.broker));
-      if (owner) return owner.broker;
+      // Pending owners reserve their scope while registration teardown awaits.
+      if (slot?.owners.some((owner) => !owner.disposed)) return slot;
+    }
+    return undefined;
+  }
+
+  brokerForContext(ctx, candidates = this.activeBrokers()) {
+    const slot = this.slotForContext(ctx);
+    if (slot) {
+      const owner = slot.active && !slot.active.disposed && candidates.includes(slot.active.broker)
+        ? slot.active : slot.owners.findLast((entry) => !entry.disposed && candidates.includes(entry.broker));
+      return owner?.broker;
     }
     // Without Cordis scope identities, only a single owner is unambiguous.
     if (!ctx?.[Symbol.for('cordis.root')] && candidates.length === 1) return candidates[0];
@@ -48,15 +58,17 @@ class RelayHostRegistry {
   }
 
   brokerForSession(id, candidates = this.activeBrokers()) {
+    // Session discovery must include suspended owners: an available ancestor
+    // may not see the live Session belonging to a scope that is handing off.
+    const brokers = [...this.owners].filter((owner) => !owner.disposed).map((owner) => owner.broker);
     candidates = candidates.filter((broker) => !broker.disposed && !broker.suspended);
     const seen = new Set();
     let sessionId = String(id);
     while (!seen.has(sessionId)) {
       seen.add(sessionId);
-      const live = candidates.map((broker) => broker.resolveSessionContext(sessionId)).find(Boolean);
+      const live = brokers.map((broker) => broker.resolveSessionContext(sessionId)).find(Boolean);
       if (!live) break;
-      const scoped = this.brokerForContext(live.ctx, candidates.filter((broker) => this.scopes.scopeOf(broker.ctx) !== undefined));
-      if (scoped) return scoped;
+      if (this.slotForContext(live.ctx, false)) return this.brokerForContext(live.ctx, candidates);
       const parent = live.session.header?.parentSession;
       if (parent === undefined) return this.brokerForContext(live.ctx, candidates);
       sessionId = String(parent);

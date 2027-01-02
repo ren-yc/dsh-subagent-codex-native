@@ -84,12 +84,14 @@ function extractJsComments(source) {
   let buffer = '';
   let bufferLine = 1;
   let mode = 'code';
-  const templateStack = [];
   const parenStack = [];
   const braceStack = [];
   let lastSig = '';
   let lastWord = '';
   let afterCloseParen = false;
+  let statementStart = true;
+  let pendingFunction;
+  let functionBody;
   const flush = () => {
     if (buffer.trim()) segments.push({ line: bufferLine, text: buffer });
     buffer = '';
@@ -98,13 +100,15 @@ function extractJsComments(source) {
   const isIdentPart = (ch) => /[A-Za-z0-9_$]/.test(ch);
   const canStartRegex = () => {
     if (!lastSig) return true;
-    if ('([{,:;=!&|?+-*%^~<>'.includes(lastSig)) return true;
+    if (lastSig === '${' || lastSig === '=>' || '([{,:;=!&|?+-*%^~<>'.includes(lastSig)) return true;
     if (afterCloseParen) return true;
     if (lastSig === '}' || lastSig === ')' || lastSig === ']') return false;
     return Boolean(lastWord) && ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'new', 'yield', 'await', 'else', 'do'].includes(lastWord);
   };
   const noteSig = (ch, word = '') => {
     afterCloseParen = false;
+    statementStart = false;
+    functionBody = undefined;
     lastSig = ch;
     lastWord = word;
   };
@@ -206,9 +210,8 @@ function extractJsComments(source) {
       if (ch === '$' && next === '{') {
         index += 2;
         mode = 'code';
-        templateStack.push(1);
-        lastSig = '{';
-        lastWord = '';
+        braceStack.push({ template: true });
+        noteSig('${');
         continue;
       }
       if (ch === '\n') line += 1;
@@ -234,11 +237,10 @@ function extractJsComments(source) {
         if (ch === '`') {
           index += 1;
           mode = 'template';
-          lastSig = '`';
-          lastWord = '';
+          noteSig('`');
         } else {
           skipQuoted(ch);
-        noteSig(ch);
+          noteSig(ch);
         }
         continue;
       }
@@ -247,47 +249,45 @@ function extractJsComments(source) {
         noteSig('/');
         continue;
       }
-      if (templateStack.length) {
-        if (ch === '{') {
-          templateStack[templateStack.length - 1] += 1;
-          index += 1;
-          noteSig(ch);
-          continue;
-        }
-        if (ch === '}') {
-          templateStack[templateStack.length - 1] -= 1;
-          index += 1;
-          if (templateStack[templateStack.length - 1] === 0) {
-            templateStack.pop();
-            mode = 'template';
-          }
-          noteSig(ch);
-          continue;
-        }
-      }
       if (ch === '(') {
-        parenStack.push(Boolean(lastWord && ['if', 'while', 'for', 'with', 'switch', 'catch'].includes(lastWord)));
+        parenStack.push({
+          control: Boolean(lastWord && ['if', 'while', 'for', 'with', 'switch', 'catch'].includes(lastWord)),
+          functionBody: pendingFunction,
+        });
+        pendingFunction = undefined;
         noteSig(ch);
         index += 1;
         continue;
       }
       if (ch === ')') {
-        const control = parenStack.pop() === true;
+        const context = parenStack.pop();
         noteSig(')');
-        if (control) afterCloseParen = true;
+        functionBody = context?.functionBody;
+        if (context?.control) {
+          afterCloseParen = true;
+          statementStart = true;
+        }
         index += 1;
         continue;
       }
       if (ch === '{') {
-        braceStack.push(lastSig === ')' || lastSig === '=>' || lastSig === ';' || lastSig === '{' || lastSig === '}');
+        // A block begins statements, while an object or interpolation begins
+        // expressions. Preserve that distinction across balanced delimiters.
+        const block = statementStart || lastSig === ')' || lastSig === '=>';
+        braceStack.push({ block, expression: functionBody?.expression });
         noteSig(ch);
+        statementStart = block;
         index += 1;
         continue;
       }
       if (ch === '}') {
-        const blockBrace = braceStack.pop() === true;
+        const context = braceStack.pop();
         noteSig('}');
-        if (blockBrace) afterCloseParen = true;
+        if (context?.template) mode = 'template';
+        else if (context?.block && !context.expression) {
+          afterCloseParen = true;
+          statementStart = true;
+        }
         index += 1;
         continue;
       }
@@ -301,11 +301,15 @@ function extractJsComments(source) {
         continue;
       }
       if (isIdentStart(ch)) {
+        const atStatementStart = statementStart;
         const start = index;
         index += 1;
         while (index < source.length && isIdentPart(source[index])) index += 1;
         lastWord = source.slice(start, index);
+        if (lastWord === 'function') pendingFunction = { expression: !atStatementStart };
         noteSig(source[index - 1], lastWord);
+        if (['else', 'do', 'try', 'finally', 'catch'].includes(lastWord)) statementStart = true;
+        if (['async', 'export', 'default'].includes(lastWord)) statementStart = atStatementStart;
         continue;
       }
       if (/[0-9]/.test(ch)) {
@@ -314,12 +318,13 @@ function extractJsComments(source) {
         noteSig('0');
         continue;
       }
-      if (ch === '-' && next === '>') {
+      if (ch === '=' && next === '>') {
         index += 2;
         noteSig('=>');
         continue;
       }
       noteSig(ch);
+      if (ch === ';') statementStart = true;
       index += 1;
       continue;
     }

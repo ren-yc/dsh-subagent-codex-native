@@ -56,6 +56,22 @@ test('relay follows a moved workspace on the same thread after confirming the ol
   h.send('{"mode":"hold"}');
   const first = await h.step();
   assert.equal(first.status, 'running');
+  const runtime = h.broker.getState(h.agent.id).runtime;
+  const call = runtime.client.call.bind(runtime.client);
+  const transitions = [];
+  runtime.client.call = async (method, params, ...args) => {
+    if (method === 'turn/start') {
+      // Reject before the shared mock can automatically stop the old turn.
+      assert.ok(transitions.includes('confirmed'), 'the old turn must be confirmed stopped before replacement');
+      transitions.push('start');
+    }
+    const result = await call(method, params, ...args);
+    if (method === 'thread/turns/list' && params.threadId === first.threadId
+      && result.data?.some((turn) => turn.id === first.turnId && turn.status === 'interrupted')) {
+      transitions.push('confirmed');
+    }
+    return result;
+  };
   h.current.cwd = h.b;
   h.send('new directory task');
   const second = await h.settle();
@@ -68,8 +84,56 @@ test('relay follows a moved workspace on the same thread after confirming the ol
   assert.equal(starts[1].params.input[0].text, 'new directory task');
   assert.equal(calls.filter((m) => m.method === 'thread/start').length, 1);
   assert.equal(calls.filter((m) => m.method === 'turn/steer').length, 0);
-  assert.ok(calls.findIndex((m) => m.method === 'turn/interrupt') < calls.indexOf(starts[1]));
+  const interruptIndex = calls.findIndex((m) => m.method === 'turn/interrupt');
+  assert.ok(interruptIndex >= 0, 'the old turn must receive an interrupt');
+  assert.deepEqual(calls[interruptIndex].params, { threadId: first.threadId, turnId: first.turnId });
+  assert.ok(interruptIndex < calls.indexOf(starts[1]), 'interrupt must precede replacement start');
+  const confirmationIndex = calls.findIndex((m, index) => index > interruptIndex
+    && m.method === 'thread/turns/list' && m.params.threadId === first.threadId);
+  assert.ok(confirmationIndex > interruptIndex, 'server state must be read after interruption');
+  assert.ok(confirmationIndex < calls.indexOf(starts[1]), 'stop confirmation must precede replacement start');
+  assert.ok(transitions.indexOf('confirmed') >= 0);
+  assert.ok(transitions.indexOf('confirmed') < transitions.indexOf('start'));
   assert.equal(h.broker.getState(h.agent.id).cancelledInputIds.size, 0);
+});
+
+test('policy replacement waits for server stop confirmation after an interrupt acknowledgement', async (t) => {
+  const h = setup(t);
+  h.send('{"mode":"hold"}');
+  const first = await h.step();
+  assert.equal(first.status, 'running');
+  const state = h.broker.getState(h.agent.id);
+  const runtime = state.runtime;
+  const call = runtime.client.call.bind(runtime.client);
+  const immediate = runtime.controller.fireInterruptImmediate;
+  const interrupts = [];
+  runtime.controller.fireInterruptImmediate = () => {};
+  runtime.client.call = async (method, params, ...args) => {
+    if (method === 'turn/interrupt') {
+      interrupts.push(params);
+      return {};
+    }
+    return call(method, params, ...args);
+  };
+  h.current.cwd = h.b;
+  h.send('new directory task after confirmed stop');
+  assert.equal((await h.step()).status, 'uncertain');
+  assert.ok(interrupts.length > 0);
+  for (const params of interrupts) assert.deepEqual(params, { threadId: first.threadId, turnId: first.turnId });
+  const latest = await call('thread/turns/list', { threadId: first.threadId, limit: 1, itemsView: 'full' });
+  assert.equal(latest.data[0].id, first.turnId);
+  assert.equal(latest.data[0].status, 'inProgress');
+  assert.equal(state.policyStopPending, true);
+  assert.equal(h.transcript().filter((m) => m.method === 'turn/start').length, 1);
+  assert.equal(state.cancelledInputIds.size, 0);
+  runtime.client.call = call;
+  runtime.controller.fireInterruptImmediate = immediate;
+  const second = await h.settle();
+  assert.equal(second.status, 'completed');
+  assert.equal(second.threadId, first.threadId);
+  const starts = h.transcript().filter((m) => m.method === 'turn/start');
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].params.input[0].text, 'new directory task after confirmed stop');
 });
 
 test('policy interruption without new input does not replay old work or create cancellation tombstones', async (t) => {

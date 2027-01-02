@@ -7,12 +7,54 @@ const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
 const { AppServerClient, Controller, fixture, until } = require('./helpers.cjs');
 const { applyRelayHost, normalizeRelayConfig } = require('../relay/host.cjs');
+const { RelayHostRegistry } = require('../relay/host-registry.cjs');
 const { RelayLlmAdapter } = require('../relay/adapter.cjs');
 const { PRESET_ID, PROVIDER, MODEL, SERVICE_NAME, TOOL_NAME } = require('../relay/constants.cjs');
 const { sessionPersistenceFixture } = require('./session-persistence.cjs');
 const toolsPlugin = require('../relay/tools.cjs');
 
 const installs = JSON.parse(process.env.DSH_TEST_INSTALLS || '[]');
+test('Session routing reserves the nearest live scope before checking broker availability', () => {
+  const root = {};
+  const context = (scope) => ({ [Symbol.for('cordis.root')]: root, scope });
+  const scopes = { scopeOf: (ctx) => ctx.scope, scopeChainOf(scope) {
+    const chain = [];
+    for (; scope; scope = scope.parent) chain.push(scope);
+    return chain;
+  } };
+  const registry = new RelayHostRegistry(context(), undefined, scopes);
+  const parentScope = {};
+  const childScope = { parent: parentScope };
+  const live = { ctx: context({ parent: childScope }), session: { header: {} } };
+  const addOwner = (scope) => {
+    const broker = { ctx: context(scope), resolveSessionContext: () => undefined };
+    const owner = { broker };
+    const slot = { owners: [owner], active: owner };
+    registry.owners.add(owner);
+    registry.slots.set(scope, slot);
+    return { owner, broker, slot };
+  };
+  const rootHost = addOwner();
+  const parent = addOwner(parentScope);
+  const child = addOwner(childScope);
+  child.broker.resolveSessionContext = () => live;
+  child.broker.suspended = true;
+  child.slot.active = undefined;
+  assert.ok(registry.brokerForSession('child') === undefined, 'a suspended owner can still discover its Session');
+  rootHost.broker.resolveSessionContext = () => live;
+  assert.ok(registry.brokerForSession('child') === undefined, 'an available ancestor cannot bypass the pending scope');
+  assert.equal(registry.brokerForContext(live.ctx, [rootHost.broker, parent.broker, child.broker]), child.broker);
+  child.broker.suspended = false;
+  child.slot.active = child.owner;
+  assert.equal(registry.brokerForSession('child'), child.broker);
+  assert.ok(registry.brokerForSession('child', [rootHost.broker, parent.broker]) === undefined,
+    'adapter candidate filtering cannot change scope ownership');
+  child.owner.disposed = child.broker.disposed = true;
+  assert.equal(registry.brokerForSession('child'), parent.broker, 'final unmount releases the scope before slot removal');
+  parent.owner.disposed = parent.broker.disposed = true;
+  assert.equal(registry.brokerForSession('child'), rootHost.broker);
+});
+
 if (!installs.length) test('Host scope integration requires an installed DSH', (t) => {
   t.skip('Pass --dsh PATH to validate against a real installed DSH');
 });
@@ -284,6 +326,87 @@ for (const install of installs) {
       ]);
       assert.equal(h.commits(), 0);
       await old.fiber.dispose();
+    });
+  }
+
+  for (const routing of ['scope hierarchy', 'parent Session']) {
+    test('scoped Host handoff never routes child execution to root through ' + routing, async (t) => {
+      const h = await hostFixture(t, install);
+      const rootFiles = fixture();
+      const childFiles = fixture();
+      const scopedLead = { id: 'handoff-lead' };
+      const scope = h.scopes.createScope(h.ctx, scopedLead);
+      t.after(() => scope.dispose());
+      const leadSession = { id: scopedLead.id, header: { id: scopedLead.id } };
+      h.agents.set(scopedLead.id, { id: scopedLead.id, ctx: scope.ctx, session: leadSession });
+      h.sessions.set(scopedLead.id, leadSession);
+      const presetScope = h.scopes.createScope(routing === 'scope hierarchy' ? scope.ctx : h.ctx, {},
+        routing === 'scope hierarchy' ? { parent: scopedLead } : undefined);
+      t.after(() => presetScope.dispose());
+      const live = h.child(childFiles, 'handoff-worker', presetScope.ctx, scopedLead.id);
+      const root = await h.mount(rootFiles);
+      const old = await h.mount(childFiles, scope.ctx, { persistence: live });
+      await presetScope.ctx.plugin(h.registryPlugin, { allow: [TOOL_NAME] }).await();
+      await presetScope.ctx.plugin(toolsPlugin).await();
+      const stepTool = h.ctx.tools.get(TOOL_NAME, live.agent);
+      assert.ok(stepTool);
+      const service = h.ctx.get(SERVICE_NAME);
+      assert.equal(service.brokerForSession(live.agent.id), old.broker);
+      const messages = [{ id: 'before-handoff', role: 'user', content: [{ type: 'text', text: 'before handoff' }] }];
+      const first = await h.run(old.broker, live.agent, messages);
+      assert.equal(first.status, 'completed');
+      await old.broker.store.appendChain;
+
+      // Hold the actual registration fiber's asynchronous cleanup, leaving
+      // the updater between suspending the old broker and activating the next.
+      const registration = [...h.ctx.registry.values()].flatMap((runtime) => [...runtime.fibers])
+        .find((fiber) => fiber.parent === old.fiber.ctx && fiber.name === 'codex-native-relay-host-owner');
+      assert.ok(registration);
+      let release, teardownStarted = false;
+      const gate = new Promise((resolve) => { release = resolve; });
+      registration.ctx.effect(() => async () => { teardownStarted = true; await gate; }, 'held registration teardown');
+      const request = { provider: PROVIDER, model: MODEL, sessionId: live.agent.id, messages, tools: [{ name: TOOL_NAME }] };
+      const replacing = h.mount(childFiles, scope.ctx, { persistence: live });
+      let replacement;
+      try {
+        await until(() => teardownStarted, 'old scoped registration teardown');
+        assert.equal(old.broker.suspended, true);
+        assert.equal(root.broker.suspended, false);
+        assert.equal(service.broker, root.broker);
+        const pending = scope.ctx.get(SERVICE_NAME);
+        assert.ok(pending.broker !== old.broker);
+        assert.equal(pending.broker.suspended, true);
+        assert.equal(typeof pending.step, 'function');
+        assert.ok(service.brokerForSession(live.agent.id) === undefined);
+        await assert.rejects(stepTool.execute({}, { agent: live.agent }), /no Host owns this child Session scope/);
+        const chunks = [];
+        for await (const chunk of h.ctx.get('llm').stream(request)) chunks.push(chunk);
+        assert.equal(chunks.length, 1);
+        assert.equal(chunks[0].type, 'finish');
+        assert.equal(chunks[0].reason.kind, 'error');
+        assert.match(chunks[0].reason.failure.message, /no Host owns this child Session scope/);
+        assert.equal(root.broker.getState(live.agent.id), undefined);
+        assert.deepEqual(h.transcript(rootFiles), []);
+      } finally {
+        release();
+        replacement = await replacing;
+      }
+      assert.equal(service.brokerForSession(live.agent.id), replacement.broker);
+      const chunks = [];
+      for await (const chunk of h.ctx.get('llm').stream(request)) chunks.push(chunk);
+      assert.equal(chunks[0].blockType, 'tool-call');
+      messages.push({ id: 'after-handoff', role: 'user', content: [{ type: 'text', text: 'after handoff' }] });
+      const result = await h.run(replacement.broker, live.agent, messages);
+      assert.equal(result.status, 'completed');
+      assert.equal(result.threadId, first.threadId);
+      assert.deepEqual(h.transcript(childFiles).filter((rpc) => rpc.method === 'turn/start')
+        .map((rpc) => rpc.params.input[0].text), ['before handoff', 'after handoff']);
+      assert.equal(root.broker.getState(live.agent.id), undefined);
+      await replacement.fiber.dispose();
+      assert.equal(service.brokerForSession(live.agent.id), old.broker);
+      await old.fiber.dispose();
+      assert.equal(service.brokerForSession(live.agent.id), root.broker);
+      assert.equal(h.commits(), 0);
     });
   }
 

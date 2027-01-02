@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const vm = require('node:vm');
 const scanner = require('../scripts/forbidden-refs.cjs');
 const sampleCode = ['M', '0'].join('');
 
@@ -50,4 +51,66 @@ test('forbidden-refs is not confused by regex literals, char classes or template
   assert.equal(scanner.scanSource('x.cjs', `while (ok) /["a]/.test(x); // ${sampleCode}\n`).length, 1);
   assert.equal(scanner.scanSource('x.cjs', `function f() {} /["a]/.test(x); // ${sampleCode}\n`).length, 1);
   assert.equal(scanner.scanSource('x.cjs', `const q = (x) / 2; // ${sampleCode}\n`).length, 1);
+});
+
+test('forbidden-refs recognizes regex statements after balanced statement blocks', () => {
+  const statement = `/["a]/.test(value); // ${sampleCode}\n`;
+  const sources = [
+    ['standalone block', `{} ${statement}`],
+    ['nested standalone blocks', `{ {} ${statement} }`],
+    ['conditional block', `if (ok) {} ${statement}`],
+    ['else block', `if (ok) {} else {} ${statement}`],
+    ['optional catch binding', `try {} catch {} ${statement}`],
+    ['catch binding', `try {} catch (error) {} ${statement}`],
+    ['finally block', `try {} finally {} ${statement}`],
+    ['do block', `do {} while (false); ${statement}`],
+    ['function declaration', `function f() {} ${statement}`],
+    ['assigned arrow block', `const f = () => {}\n${statement}`],
+    ['standalone arrow block', `value => {}\n${statement}`],
+    ['async arrow block', `const f = async () => {}\n${statement}`],
+    ['destructured arrow parameter', `const f = ({ value }) => {}\n${statement}`],
+    ['arrow body', `const f = () => { {} ${statement} };`],
+    ['arrow control block', `const f = () => { if (ok) {} else {} ${statement} };`],
+    ['template expression block', 'const t = `${(() => { {} ' + statement + ' })()}`;'],
+    ['nested template expression', 'const t = `${`${(() => { try {} catch {} ' + statement + ' })()}`}`;'],
+  ];
+  for (const [name, source] of sources) {
+    assert.doesNotThrow(() => new vm.Script(source), name);
+    const hits = scanner.scanSource('x.cjs', source);
+    assert.equal(hits.length, 1, name);
+    assert.equal(hits[0].text, sampleCode, name);
+    assert.equal(hits[0].line, source.split('\n').findIndex((line) => line.includes(`// ${sampleCode}`)) + 1, name);
+  }
+});
+
+test('forbidden-refs distinguishes expression division and literal comment markers', () => {
+  const sources = [
+    `const q = ({ value: 1 }) / 2; // ${sampleCode}\n`,
+    `const q = { value: 1 } / 2; // ${sampleCode}\n`,
+    `const q = function () {} / 2; // ${sampleCode}\n`,
+    `const q = function named() {} / 2; // ${sampleCode}\n`,
+    `const q = (() => {}) / 2; // ${sampleCode}\n`,
+    'const t = `${{ value: 1 } / 2 /* ' + sampleCode + ' */}`;',
+    'const t = `${function () {} / 2 /* ' + sampleCode + ' */}`;',
+  ];
+  for (const source of sources) {
+    assert.doesNotThrow(() => new vm.Script(source));
+    const hits = scanner.scanSource('x.cjs', source);
+    assert.equal(hits.length, 1, source);
+    assert.equal(hits[0].text, sampleCode, source);
+  }
+  const literals = [
+    `const r = /[//${sampleCode}"']/;`,
+    `{} /[//${sampleCode}"']/.test(value);`,
+    `if (ok) {} else {} /[//${sampleCode}"']/.test(value);`,
+    `try {} catch {} /[//${sampleCode}"']/.test(value);`,
+    `const f = () => {}\n/[//${sampleCode}"']/.test(value);`,
+    'const s = "// ' + sampleCode + '"; const t = `/* ' + sampleCode + ' */`;',
+    'const t = `${{ value: "// ' + sampleCode + '" }} raw /* ' + sampleCode + ' */`;',
+    'const t = `${`nested // ' + sampleCode + ' ${"/* ' + sampleCode + ' */"}`} raw`;',
+  ];
+  for (const source of literals) {
+    assert.doesNotThrow(() => new vm.Script(source));
+    assert.equal(scanner.scanSource('x.cjs', source).length, 0, source);
+  }
 });

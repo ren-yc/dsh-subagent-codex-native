@@ -3,6 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { createRequire } = require('node:module');
+const { pathToFileURL } = require('node:url');
 const { AppServerClient, Controller, fixture, relayHeader, relayConfig, relayBroker,
   userMsg, writeControl, readTranscript, withCodexHome } = require('./helpers.cjs');
 const { RelayBroker } = require('../relay/broker.cjs');
@@ -205,6 +207,151 @@ function deferred() {
   const promise = new Promise((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+function inboxWaitFixture(t, session) {
+  const broker = new RelayBroker({ config: { relay: { waitSliceMs: 8000 } },
+    ctx: { get: (name) => name === 'sessions' ? { get: (id) => id === session.id ? session : undefined } : undefined } });
+  t.after(() => broker.dispose());
+  const completion = deferred();
+  const controller = { waitForTurn: t.mock.fn(() => completion.promise), fireInterruptImmediate: t.mock.fn() };
+  const state = broker.ensureSession(session.id);
+  state.threadId = 'inbox-thread';
+  state.runtime = { controller, dispose() {} };
+  const signal = new AbortController();
+  const removeListener = t.mock.method(signal.signal, 'removeEventListener');
+  const reads = t.mock.method(session, 'ownEvents');
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const timeouts = t.mock.method(globalThis, 'setTimeout');
+  const clearTimer = t.mock.method(globalThis, 'clearTimeout');
+  const intervals = t.mock.method(globalThis, 'setInterval');
+  const clearLoop = t.mock.method(globalThis, 'clearInterval');
+  return { broker, state, controller, completion, signal, removeListener, reads, timeouts, clearTimer, intervals, clearLoop };
+}
+
+function memoryInboxSession() {
+  const events = [];
+  return { id: 'inbox-child', seq: 0, ownEvents: () => events, append(type, data) {
+    const event = { type, data, seq: this.seq++, time: 0 };
+    events.push(event);
+    return event;
+  } };
+}
+
+function appendInboxMessage(session, target) {
+  return session.append('agent/inbox/spliced', { target, start: 0, inserted: [{
+    id: 'input-' + session.seq, role: 'user', source: { kind: target === 'next-turn' ? 'user' : 'agent-message' },
+    content: [{ type: 'text', text: 'new input' }],
+  }] });
+}
+
+async function assertFirstInboxWakeup(t, session, target) {
+  const h = inboxWaitFixture(t, session);
+  let wakeups = 0;
+  for (let round = 0; round < 2; round += 1) {
+    const baseline = session.seq;
+    const timersBefore = h.timeouts.mock.callCount();
+    const waiting = h.broker.waitSlice(h.state, 'inbox-turn', h.signal.signal).then(() => { wakeups += 1; });
+    assert.equal(h.state.wakeWaiters.size, 1);
+    t.mock.timers.tick(200);
+    await Promise.resolve();
+    assert.equal(wakeups, round, 'events before the next-position cursor must not replay');
+    assert.equal(h.timeouts.mock.callCount(), timersBefore + 1, 'old events do not schedule an early wake');
+    assert.equal(appendInboxMessage(session, target).seq, baseline, 'the first new event equals the cursor');
+    t.mock.timers.tick(100);
+    assert.equal(h.state.inboxWatermarkSeq, session.seq, 'watermark remains the next unread position');
+    assert.equal(h.timeouts.mock.callCount(), timersBefore + 2, 'the first new event schedules the early wake');
+    for (const onWake of h.state.wakeWaiters) { onWake(); onWake(); }
+    assert.equal(h.timeouts.mock.callCount(), timersBefore + 2, 'overlapping notifications share one wake timer');
+    t.mock.timers.tick(49);
+    await Promise.resolve();
+    assert.equal(wakeups, round);
+    t.mock.timers.tick(1);
+    await Promise.resolve();
+    assert.equal(wakeups, round + 1, 'one inbox event wakes without waiting for the full slice');
+    await waiting;
+    assert.equal(h.state.wakeWaiters.size, 0);
+    assert.equal(h.removeListener.mock.callCount(), round + 1);
+  }
+  const reads = h.reads.mock.callCount();
+  h.completion.resolve();
+  await Promise.resolve();
+  h.signal.abort();
+  t.mock.timers.tick(8000);
+  assert.equal(wakeups, 2, 'late completion, abort and timers cannot wake a settled waiter');
+  assert.equal(h.reads.mock.callCount(), reads, 'settled waiters stop polling');
+  assert.equal(h.controller.fireInterruptImmediate.mock.callCount(), 0, 'settled waiters remove abort listeners');
+  assert.deepEqual(h.clearLoop.mock.calls.map((call) => call.arguments[0]), h.intervals.mock.calls.map((call) => call.result));
+  for (const call of h.timeouts.mock.calls) {
+    assert.ok(h.clearTimer.mock.calls.some((cleared) => cleared.arguments[0] === call.result), 'each slice and wake timer is cleared');
+  }
+}
+
+test('relay inbox wakeup accepts the first new event at the half-open cursor for both targets', async (t) => {
+  for (const target of ['next-step', 'next-turn']) {
+    for (const history of [false, true]) {
+      await t.test(target + (history ? ' with history' : ' from zero'), async (st) => {
+        const session = memoryInboxSession();
+        if (history) appendInboxMessage(session, target);
+        await assertFirstInboxWakeup(st, session, target);
+      });
+    }
+  }
+});
+
+test('relay inbox wakeup cleans pending timers on abort, completion and slice expiry', async (t) => {
+  for (const ending of ['abort', 'completion', 'expiry']) {
+    await t.test(ending, async (st) => {
+      const session = memoryInboxSession();
+      const h = inboxWaitFixture(st, session);
+      let wakeups = 0;
+      const waiting = h.broker.waitSlice(h.state, 'inbox-turn', h.signal.signal).then(() => { wakeups += 1; });
+      if (ending !== 'expiry') {
+        appendInboxMessage(session, 'next-turn');
+        st.mock.timers.tick(100);
+        assert.equal(h.timeouts.mock.callCount(), 2, 'inbox wake is pending');
+      }
+      if (ending === 'abort') h.signal.abort();
+      else if (ending === 'completion') h.completion.resolve();
+      else st.mock.timers.tick(8000);
+      await waiting;
+      assert.equal(wakeups, 1);
+      assert.equal(h.state.wakeWaiters.size, 0);
+      assert.equal(h.removeListener.mock.callCount(), 1);
+      const reads = h.reads.mock.callCount();
+      st.mock.timers.tick(8000);
+      h.completion.resolve();
+      await Promise.resolve();
+      h.signal.abort();
+      assert.equal(wakeups, 1);
+      assert.equal(h.reads.mock.callCount(), reads);
+      assert.equal(h.controller.fireInterruptImmediate.mock.callCount(), ending === 'abort' ? 1 : 0);
+      for (const call of h.timeouts.mock.calls) {
+        assert.ok(h.clearTimer.mock.calls.some((cleared) => cleared.arguments[0] === call.result), 'pending timers are cleared');
+      }
+      assert.equal(h.clearLoop.mock.callCount(), 1);
+    });
+  }
+});
+
+test('relay inbox wakeup matches the installed DSH Session append cursor for both targets', async (t) => {
+  const installs = JSON.parse(process.env.DSH_TEST_INSTALLS || '[]');
+  if (!installs.length) { t.skip('Pass --dsh PATH to validate the installed Session cursor'); return; }
+  for (const install of installs) {
+    const anchor = createRequire(path.join(install, 'package.json'));
+    const [{ Session }, { ArraySessionData }] = await Promise.all([
+      import(pathToFileURL(anchor.resolve('@deepseek-ai/dsh-session-store')).href),
+      import(pathToFileURL(anchor.resolve('@deepseek-ai/dsh-session-data')).href),
+    ]);
+    for (const target of ['next-step', 'next-turn']) {
+      await t.test(target + ' using ' + install, async (st) => {
+        const header = { version: 4, createdAt: 1, ...relayHeader('installed-inbox-child', process.cwd()) };
+        const session = Session.fromData(new ArraySessionData({ header, events: [], inheritedEventCount: 0 }), { mode: 'create' });
+        appendInboxMessage(session, target);
+        await assertFirstInboxWakeup(st, session, target);
+      });
+    }
+  }
+});
 
 test('broker drives a real stdio app-server child thread to completion and repeats on the same thread', async (t) => {
   const f = fixture();

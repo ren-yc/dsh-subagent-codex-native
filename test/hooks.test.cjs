@@ -1,4 +1,5 @@
 'use strict';
+require('./guard.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -6,8 +7,7 @@ const path = require('node:path');
 const { resolveHookDir, hookBodies, installHooks } = require('../scripts/install-hooks.cjs');
 const forbiddenRefs = require('../scripts/forbidden-refs.cjs');
 
-const root = path.resolve(__dirname, '..');
-const tempRoot = process.env.DSH_TEST_ROOT || root;
+const tempRoot = process.env.DSH_TEST_ROOT;
 
 test('install-hooks resolves relative git hook paths against repository root', () => {
   assert.equal(
