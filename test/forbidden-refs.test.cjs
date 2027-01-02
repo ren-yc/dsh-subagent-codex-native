@@ -2,6 +2,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
 const scanner = require('../scripts/forbidden-refs.cjs');
 const sampleCode = ['M', '0'].join('');
 
@@ -24,11 +26,141 @@ test('forbidden-refs scans markdown prose but skips fenced code blocks', () => {
   assert.deepEqual(hits.map((hit) => hit.line), [1, 5]);
 });
 
-test('forbidden-refs scans comments in config files and strips commit commentary', () => {
+test('forbidden-refs scans config comments and retains direct commit message comments', () => {
   assert.equal(scanner.scanSource('.github/workflows/ci.yml', `# see ${sampleCode}\nname: CI\n`).length, 1);
   assert.equal(scanner.scanSource('.github/workflows/ci.yml', 'name: CI\n').length, 0);
-  assert.equal(scanner.scanCommitMessage(`feat: add adapter\n# ${sampleCode} comment\n`).length, 0);
-  assert.equal(scanner.scanCommitMessage(`feat: add adapter\n# ------------------------ >8 ------------------------\n${sampleCode}\n`).length, 0);
+  assert.equal(scanner.scanCommitMessage(`feat: add adapter\n# ${sampleCode} comment\n`).length, 1);
+  assert.equal(scanner.scanCommitMessage(`feat: add adapter\n# ------------------------ >8 ------------------------\n${sampleCode}\n`).length, 1);
+});
+
+test('forbidden-refs applies cleanup modes to direct and editor-generated messages', () => {
+  const direct = `feat: add adapter\n# ${sampleCode}\n`;
+  const banner = '# Please enter the commit message for your changes. Lines starting';
+  const template = `feat: add adapter\n${banner}\n# ${sampleCode}\n`;
+  const scissors = '# ------------------------ >8 ------------------------';
+  const withTail = `${template}${scissors}\n${sampleCode}\n`;
+  assert.equal(scanner.scanCommitMessage(template).length, 0);
+  assert.deepEqual(scanner.scanCommitMessage(withTail).map(hit => hit.line), [5]);
+  for (const cleanup of ['default', '', undefined]) {
+    assert.deepEqual(scanner.scanCommitMessage(withTail, { cleanup, edited: true }).map(hit => hit.line), [5]);
+    assert.deepEqual(scanner.scanCommitMessage(withTail, { cleanup, edited: false }).map(hit => hit.line), [3, 5]);
+  }
+  for (const cleanup of ['default', 'whitespace', 'verbatim']) {
+    assert.equal(scanner.scanCommitMessage(direct, { cleanup, edited: false }).length, 1, cleanup);
+  }
+  assert.equal(scanner.scanCommitMessage(direct, { cleanup: 'strip' }).length, 0);
+  for (const cleanup of ['whitespace', 'verbatim']) {
+    assert.equal(scanner.scanCommitMessage(withTail, { cleanup }).length, 2, cleanup);
+  }
+  assert.deepEqual(scanner.scanCommitMessage(withTail, { cleanup: 'scissors' }).map(hit => hit.line), [3]);
+  assert.deepEqual(scanner.scanCommitMessage(withTail, { cleanup: 'scissors', edited: true }).map(hit => hit.line), [3]);
+  assert.deepEqual(scanner.scanCommitMessage(withTail, { cleanup: 'scissors', edited: false }).map(hit => hit.line), [3, 5]);
+  assert.equal(scanner.scanCommitMessage(withTail, { cleanup: 'strip' }).length, 1);
+  assert.equal(scanner.scanCommitMessage(withTail, { cleanup: 'strip', edited: false }).length, 1);
+  assert.equal(scanner.scanCommitMessage(`feat: x\n  # ${sampleCode}\n`, { cleanup: 'strip' }).length, 1);
+  assert.equal(scanner.scanCommitMessage(`# ignored\nfeat: ${sampleCode}`, { cleanup: 'strip' })[0].line, 2);
+  assert.equal(scanner.readCommitCleanup((args) => {
+    assert.deepEqual(args, ['config', '--get', 'commit.cleanup']);
+    return 'verbatim\n';
+  }), 'verbatim');
+  assert.equal(scanner.readCommitCleanup(() => { throw new Error('child process unavailable'); }), 'default');
+});
+
+test('forbidden-refs message CLI honors the no-editor hook environment over template banners', () => {
+  const dir = fs.mkdtempSync(path.join(process.env.DSH_TEST_ROOT, 'scanner-message-'));
+  const file = path.join(dir, 'message.txt');
+  const previousEditor = process.env.GIT_EDITOR;
+  const template = `feat: x\n# Please enter the commit message\n# ${sampleCode}\n`;
+  try {
+    for (const editor of [undefined, ':']) {
+      if (editor === undefined) delete process.env.GIT_EDITOR;
+      else process.env.GIT_EDITOR = editor;
+      fs.writeFileSync(file, `feat: x\n# ${sampleCode}\n`);
+      assert.equal(scanner.main(['--message-file', file]), 1);
+      fs.writeFileSync(file, template);
+      assert.equal(scanner.main(['--message-file', file]), editor === ':' ? 1 : 0);
+      fs.writeFileSync(file, `${template}# ------------------------ >8 ------------------------\n${sampleCode}\n`);
+      assert.equal(scanner.main(['--message-file', file]), 1, 'default cleanup retains the non-comment tail');
+    }
+  } finally {
+    if (previousEditor === undefined) delete process.env.GIT_EDITOR;
+    else process.env.GIT_EDITOR = previousEditor;
+  }
+});
+
+test('forbidden-refs tree listing uses repository-root-relative paths', () => {
+  const root = fs.mkdtempSync(path.join(process.env.DSH_TEST_ROOT, 'scanner-tree-'));
+  fs.writeFileSync(path.join(root, 'root.cjs'), `// ${sampleCode}\n`);
+  const calls = [];
+  const hits = scanner.scanTree((args) => {
+    calls.push(args);
+    if (args[0] === 'rev-parse') return root + '\n';
+    assert.deepEqual(args, ['-C', root, 'ls-files', '-z']);
+    return 'root.cjs\0';
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].path, 'root.cjs');
+});
+
+test('forbidden-refs matches Markdown closing fence character, length and trailing space', () => {
+  for (const marker of ['`', '~']) {
+    const opening = marker.repeat(4) + 'md';
+    for (const inner of [marker.repeat(3), marker.repeat(4) + ' trailing', marker.repeat(5) + ' trailing',
+      (marker === '`' ? '~' : '`').repeat(4), '    ' + marker.repeat(4), '\t' + marker.repeat(4)]) {
+      const source = [opening, inner, sampleCode, marker.repeat(4), sampleCode].join('\n');
+      assert.deepEqual(scanner.scanSource('notes.md', source).map(hit => hit.line), [5], source);
+    }
+    for (const closing of [marker.repeat(4), marker.repeat(5), '   ' + marker.repeat(4) + ' \t']) {
+      const source = ['   ' + opening, sampleCode, closing, sampleCode].join('\n');
+      assert.deepEqual(scanner.scanSource('notes.md', source).map(hit => hit.line), [4], source);
+    }
+    const nested = [opening, marker.repeat(3), sampleCode, marker.repeat(3), marker.repeat(4)].join('\n');
+    assert.equal(scanner.scanSource('notes.md', nested).length, 0);
+    for (const indentation of ['    ', '\t']) {
+      assert.equal(scanner.scanSource('notes.md', `${indentation}${opening}\n${sampleCode}`).length, 1);
+    }
+  }
+});
+
+test('forbidden-refs preserves division after prefix and postfix update expressions', () => {
+  for (const expression of ['count++', 'count--', '++count', '--count', '(count++)', '(--count)',
+    'obj.count++', 'obj.count--', 'list[0]++', 'list[0]--']) {
+    for (const body of [
+      `${expression} / 2; // ${sampleCode}\n`,
+      `const result = ${expression} / 2; /* ${sampleCode} */`,
+      `function f() { return ${expression} / 2; // ${sampleCode}\n}`,
+      `${expression} / /[//${sampleCode}]/.source.length; // ${sampleCode}\n`,
+    ]) {
+      assert.doesNotThrow(() => new vm.Script(body), body);
+      const hits = scanner.scanSource('x.cjs', body);
+      assert.equal(hits.length, 1, body);
+      assert.equal(hits[0].text, sampleCode, body);
+    }
+  }
+  for (const operator of ['++', '--']) {
+    const source = `count${operator}; /[//${sampleCode}]/.test(value);`;
+    assert.doesNotThrow(() => new vm.Script(source));
+    assert.equal(scanner.scanSource('x.cjs', source).length, 0);
+  }
+  const regexDivision = `const result = /[//${sampleCode}]/ / 2; // ${sampleCode}`;
+  assert.doesNotThrow(() => new vm.Script(regexDivision));
+  assert.equal(scanner.scanSource('x.cjs', regexDivision).length, 1);
+});
+
+test('forbidden-refs treats keyword property names as expression endings', () => {
+  for (const name of ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of',
+    'new', 'yield', 'await', 'else', 'do', 'class', 'function', 'if', 'while']) {
+    for (const accessor of ['.', '?.']) {
+      for (const suffix of ['', '()']) {
+        const source = `obj${accessor}${name}${suffix} / 2; // ${sampleCode}\n`;
+        assert.doesNotThrow(() => new vm.Script(source), source);
+        const hits = scanner.scanSource('x.cjs', source);
+        assert.equal(hits.length, 1, source);
+        assert.equal(hits[0].text, sampleCode, source);
+      }
+    }
+  }
 });
 
 test('forbidden-refs detects plan paths, batches, sections and attribution forms', () => {

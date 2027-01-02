@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { selectTempBase } = require('../scripts/test.cjs');
 
 const root = path.resolve(__dirname, '..');
 const TEXT_SUFFIXES = new Set([
@@ -35,4 +36,46 @@ test('repository text files are valid UTF-8 without BOM', () => {
     assert.ok(!(buffer[0] === 0xEF && buffer[1] === 0xBB && buffer[2] === 0xBF), `BOM found in ${rel}`);
     assert.doesNotThrow(() => decoder.decode(buffer), `invalid UTF-8 in ${rel}`);
   }
+});
+
+test('test launcher selects a writable real directory outside the standing temporary grant', () => {
+  const calls = [];
+  const candidates = new Map();
+  const fileSystem = {
+    realpathSync: { native(candidate) {
+      calls.push(candidate);
+      if (!candidates.has(candidate)) throw new Error('missing directory');
+      return candidates.get(candidate).real;
+    } },
+    statSync(real) { return { isDirectory: () => [...candidates.values()].find(value => value.real === real).directory !== false }; },
+    accessSync(real, mode) {
+      assert.equal(mode, fs.constants.W_OK | fs.constants.X_OK);
+      if ([...candidates.values()].find(value => value.real === real).writable === false) throw new Error('not writable');
+    },
+  };
+  const options = { platform: 'linux', homeDir: '/home/tester', tempDir: '/tmp', fileSystem };
+  candidates.set('/var/tmp', { real: '/var/tmp' });
+  assert.equal(selectTempBase(options), '/var/tmp');
+  candidates.clear();
+  candidates.set('/home/tester/.cache', { real: '/home/tester/.cache' });
+  assert.equal(selectTempBase(options), '/home/tester/.cache');
+  candidates.set('/var/tmp', { real: '/var/tmp', writable: false });
+  assert.equal(selectTempBase(options), '/home/tester/.cache');
+  candidates.set('/var/tmp', { real: '/tmp/linked-var-tmp' });
+  assert.equal(selectTempBase(options), '/home/tester/.cache');
+  candidates.set('/home/tester/.cache', { real: '/tmp/cache-link' });
+  candidates.set('/home/tester', { real: '/home/tester' });
+  assert.equal(selectTempBase(options), '/home/tester');
+  candidates.set('/home/tester/.cache', { real: '/home/tester/.cache', directory: false });
+  assert.equal(selectTempBase(options), '/home/tester');
+  candidates.set('/tmp', { real: '/worker-temp' });
+  candidates.set('/home/tester/.cache', { real: '/worker-temp/cache' });
+  assert.equal(selectTempBase(options), '/home/tester');
+  candidates.set('/tmp', { real: '/tmp' });
+  candidates.set('/home/tester/.cache', { real: '/tmp/cache' });
+  candidates.set('/home/tester', { real: '/tmp' });
+  assert.throws(() => selectTempBase(options), /No writable test temporary directory outside \/tmp/);
+  calls.length = 0;
+  assert.equal(selectTempBase({ ...options, platform: 'win32', tempDir: 'C:/Temp' }), 'C:/Temp');
+  assert.deepEqual(calls, []);
 });

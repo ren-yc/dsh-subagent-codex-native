@@ -109,7 +109,7 @@ function extractJsComments(source) {
   };
   const canStartRegex = () => {
     if (!lastSig) return true;
-    if (lastSig === '${' || lastSig === '=>' || '([{,:;=!&|?+-*%^~<>'.includes(lastSig)) return true;
+    if (lastSig === '${' || lastSig === '=>' || '([{,:;=!&|?+-*/%^~<>'.includes(lastSig)) return true;
     if (afterCloseParen) return true;
     if (lastSig === '}' || lastSig === ')' || lastSig === ']') return false;
     if (lastWord === 'extends' && currentClassHead()?.stage === 'heritage') return true;
@@ -268,7 +268,7 @@ function extractJsComments(source) {
       }
       if (ch === '/' && canStartRegex()) {
         skipRegex();
-        noteSig('/');
+        noteSig('regex');
         continue;
       }
       if (ch === '(') {
@@ -319,7 +319,7 @@ function extractJsComments(source) {
       }
       if (isIdentStart(ch)) {
         const atStatementStart = statementStart;
-        const property = lastSig === '.';
+        const property = lastSig === '.' || lastSig === '?.';
         const start = index;
         index += 1;
         while (index < source.length && isIdentPart(source[index])) index += 1;
@@ -335,8 +335,8 @@ function extractJsComments(source) {
           classHeads.push({ stage: 'name', expression: !atStatementStart,
             parens: parenStack.length, braces: braceStack.length, brackets: bracketDepth });
         }
-        if (lastWord === 'function') pendingFunction = { expression: !atStatementStart };
-        noteSig(source[index - 1], lastWord);
+        if (lastWord === 'function' && !property) pendingFunction = { expression: !atStatementStart };
+        noteSig(source[index - 1], property ? '' : lastWord);
         labelCandidate = atStatementStart;
         if (['else', 'do', 'try', 'finally', 'catch'].includes(lastWord)) statementStart = true;
         if (['async', 'export', 'default'].includes(lastWord)) statementStart = atStatementStart;
@@ -351,6 +351,16 @@ function extractJsComments(source) {
       if (ch === '=' && next === '>') {
         index += 2;
         noteSig('=>');
+        continue;
+      }
+      if ((ch === '+' || ch === '-') && next === ch) {
+        index += 2;
+        noteSig(ch + next);
+        continue;
+      }
+      if (ch === '?' && next === '.' && !/[0-9]/.test(source[index + 2] || '')) {
+        index += 2;
+        noteSig('?.');
         continue;
       }
       const label = ch === ':' && labelCandidate;
@@ -371,11 +381,11 @@ function extractMarkdownLines(source) {
   let fence;
   for (let i = 0; i < source.length; i += 1) {
     const line = source[i];
-    const match = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (match) {
       const marker = match[1][0];
-      if (!fence) fence = marker;
-      else if (fence === marker) fence = undefined;
+      if (!fence) fence = { marker, length: match[1].length };
+      else if (fence.marker === marker && match[1].length >= fence.length && /^[ \t]*$/.test(match[2])) fence = undefined;
       continue;
     }
     if (!fence) segments.push({ line: i + 1, text: line });
@@ -421,18 +431,33 @@ function scanText(filePath, text) {
   return hits;
 }
 
-function stripGitCommentary(message) {
+function stripGitCommentary(message, {
+  cleanup = 'default',
+  edited = /^# Please enter the commit message(?: for your changes)?(?:[.\s]|$)/m.test(message),
+} = {}) {
+  const mode = !cleanup || cleanup === 'default' ? (edited ? 'strip' : 'whitespace') : cleanup;
+  if (mode === 'whitespace' || mode === 'verbatim' || (mode === 'scissors' && !edited)) return message;
+  if (mode !== 'strip' && mode !== 'scissors') return message;
+  const truncate = edited && mode === 'scissors';
   const lines = [];
   for (const line of message.split(/\r?\n/)) {
-    if (/^# -{8,} >8 -{8,}$/.test(line)) break;
-    if (line.trimStart().startsWith('#')) continue;
-    lines.push(line);
+    if (truncate && /^# ------------------------ >8 ------------------------[ \t]*$/.test(line)) break;
+    // Keep placeholders so diagnostics retain the original file's line numbers.
+    lines.push(mode === 'strip' && line.startsWith('#') ? '' : line);
   }
   return lines.join('\n');
 }
 
-function scanCommitMessage(message) {
-  return scanText('<commit-message>', stripGitCommentary(message));
+function scanCommitMessage(message, options) {
+  return scanText('<commit-message>', stripGitCommentary(message, options));
+}
+
+function readCommitCleanup(gitRunner = git) {
+  try {
+    return gitRunner(['config', '--get', 'commit.cleanup']).trim() || 'default';
+  } catch {
+    return 'default';
+  }
 }
 
 class ScanFailure extends Error {}
@@ -450,17 +475,17 @@ function git(args) {
   }
 }
 
-function repoRoot() {
+function repoRoot(gitRunner = git) {
   try {
-    return git(['rev-parse', '--show-toplevel']).trim();
+    return gitRunner(['rev-parse', '--show-toplevel']).trim();
   } catch (err) {
     throw new ScanFailure(`cannot locate repository root: ${err.message}`);
   }
 }
 
-function scanTree() {
-  const root = repoRoot();
-  const files = git(['ls-files', '-z']).split('\0').filter(Boolean);
+function scanTree(gitRunner = git) {
+  const root = repoRoot(gitRunner);
+  const files = gitRunner(['-C', root, 'ls-files', '-z']).split('\0').filter(Boolean);
   const hits = [];
   for (const rel of files) {
     if (!isTextPath(rel)) continue;
@@ -538,7 +563,11 @@ function main(argv) {
       } catch (err) {
         throw new ScanFailure(`cannot read message file: ${err.message}`);
       }
-      hits = scanCommitMessage(text);
+      hits = scanCommitMessage(text, {
+        cleanup: readCommitCleanup(),
+        // Git's hook contract sets GIT_EDITOR=: when no message editor runs.
+        edited: process.env.GIT_EDITOR === ':' ? false : undefined,
+      });
     } else if (tree) {
       hits = scanTree();
     } else {
@@ -565,6 +594,8 @@ module.exports = {
   scanText,
   scanCommitMessage,
   stripGitCommentary,
+  readCommitCleanup,
+  scanTree,
   formatHits,
   main,
 };
