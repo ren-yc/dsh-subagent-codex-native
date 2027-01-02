@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-02
+
 ### Added
 
 - Optional local relay mode (`relay.enabled: true`): deterministic `codex-native-relay` LLM adapter, `codex-native-relay` agent preset with only `codex_relay_step`, and a host broker giving each delegated child its own Codex app-server process and bound Codex thread with permission intersection. Disabled by default.
