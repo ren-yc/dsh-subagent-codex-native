@@ -75,19 +75,6 @@ function findCallById(messages, callId) {
   return undefined;
 }
 
-function findLastRelayCall(messages) {
-  if (!Array.isArray(messages)) return undefined;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i];
-    if (message?.role !== 'assistant' || !Array.isArray(message.content)) continue;
-    for (let j = message.content.length - 1; j >= 0; j -= 1) {
-      const block = message.content[j];
-      if (block?.type === 'tool-call' && block.name === TOOL_NAME) return block;
-    }
-  }
-  return undefined;
-}
-
 /**
  * Find the most recent tool result answering `codex_relay_step`, if the loop has
  * not already moved past it with a new instruction or assistant message.
@@ -139,7 +126,6 @@ module.exports = {
   contentText,
   cleanTaskText,
   selectAgentInputs,
-  findLastRelayCall,
   latestRelayToolResult,
   parseRelayToolResult,
 };

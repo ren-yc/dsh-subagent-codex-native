@@ -42,10 +42,13 @@ test('ready auxiliary review preserves command credential and workspace guards',
   } finally { h.controller.dispose(); }
 });
 
-test('ready auxiliary review guards reject junction escapes', async () => {
+test('ready auxiliary review guards reject junction escapes', async (t) => {
   const h = policyHarness();
   try {
-    fs.symlinkSync(h.outside, path.join(h.cwd, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+    try { fs.symlinkSync(h.outside, path.join(h.cwd, 'linked'), process.platform === 'win32' ? 'junction' : 'dir'); } catch (error) {
+      if (error.code === 'EPERM') { t.skip('filesystem does not permit creating test links'); return; }
+      throw error;
+    }
     for (const command of ['Set-Content linked/new.txt value', 'Get-Content linked/hello.txt']) {
       assert.deepEqual(await h.request({ command }), { decision: 'decline' });
     }
@@ -78,7 +81,7 @@ test('ready reviewer keeps hard denials local and replies with one-shot decision
   } finally { h.controller.dispose(); }
 });
 
-test('structured file approvals reach a ready reviewer only with valid paths', async () => {
+test('structured file approvals reach a ready reviewer only with valid paths', async (t) => {
   const h = policyHarness();
   try {
     const method = 'item/fileChange/requestApproval';
@@ -90,8 +93,13 @@ test('structured file approvals reach a ready reviewer only with valid paths', a
       assert.deepEqual(await h.request({ fileChanges }, method), { decision: 'decline' });
     }
     assert.equal(h.reviews.length, 2);
-    fs.symlinkSync(h.outside, path.join(h.cwd, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
-    assert.deepEqual(await h.request({ fileChanges: { 'linked/new.txt': { kind: 'add' } } }, method), { decision: 'decline' });
-    assert.equal(h.reviews.length, 2);
+    await t.test('junction escapes are denied before review', async (st) => {
+      try { fs.symlinkSync(h.outside, path.join(h.cwd, 'linked'), process.platform === 'win32' ? 'junction' : 'dir'); } catch (error) {
+        if (error.code === 'EPERM') { st.skip('filesystem does not permit creating test links'); return; }
+        throw error;
+      }
+      assert.deepEqual(await h.request({ fileChanges: { 'linked/new.txt': { kind: 'add' } } }, method), { decision: 'decline' });
+      assert.equal(h.reviews.length, 2);
+    });
   } finally { h.controller.dispose(); }
 });

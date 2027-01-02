@@ -4,17 +4,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
-const { AppServerClient, Controller, fixture } = require('./helpers.cjs');
-const { RelayBroker } = require('../relay/broker.cjs');
+const { fixture, relayHeader, relayConfig, relayBroker, userMsg, readTranscript, withCodexHome, collect } = require('./helpers.cjs');
 const { RelayLlmAdapter } = require('../relay/adapter.cjs');
 const toolsPlugin = require('../relay/tools.cjs');
-const { MODEL, PRESET_ID, PROVIDER, SERVICE_NAME, TOOL_NAME } = require('../relay/constants.cjs');
-
-async function collect(stream) {
-  const chunks = [];
-  for await (const chunk of stream) chunks.push(chunk);
-  return chunks;
-}
+const { MODEL, PROVIDER, SERVICE_NAME, TOOL_NAME } = require('../relay/constants.cjs');
 
 function historicResult(messages, value, isError = false) {
   const callId = 'historic-step-' + messages.length;
@@ -26,17 +19,13 @@ function historicResult(messages, value, isError = false) {
 async function recoveryFixture(t, { status = 'completed', text = 'CURRENT TURN RESULT', noText = false } = {}) {
   const f = fixture();
   const stateDir = path.join(f.root, 'relay-state');
-  const oldCodexHome = process.env.CODEX_HOME;
-  process.env.CODEX_HOME = f.codexHome;
-  t.after(() => { process.env.CODEX_HOME = oldCodexHome; });
-  const header = { id: 'adapter-recovery-child', parentSession: 'adapter-recovery-lead', cwd: f.cwd,
-    origin: 'subagent', delegationDepth: 1, agentPreset: PRESET_ID, isSeeded: false };
+  withCodexHome(t, f);
+  const header = relayHeader('adapter-recovery-child', f.cwd, { parentSession: 'adapter-recovery-lead' });
   const threadId = 'thread-recovery';
   const oldTurnId = 'turn-old';
   const turnId = 'turn-current';
   const oldText = 'STALE PREVIOUS TURN RESULT';
-  const messages = [{ id: 'old-input', role: 'user', source: { kind: 'agent-message' },
-    content: [{ type: 'text', text: 'already processed instruction' }] }];
+  const messages = [userMsg('old-input', 'already processed instruction')];
   let liveSession;
   let liveAgent;
   const sessions = { get: (id) => id === header.id ? liveSession : undefined };
@@ -49,13 +38,8 @@ async function recoveryFixture(t, { status = 'completed', text = 'CURRENT TURN R
   replaceSession();
   const ctx = { get: (name) => name === 'sessions' ? sessions : name === 'agents' ? agents : undefined,
     on: () => () => {} };
-  const workerEnv = f.workerEnv;
-  const config = { codexBin: process.execPath, launcher: process.execPath,
-    launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')], fixedVersion: '0.179.0',
-    workspaceRoots: [f.cwd], sandbox: 'workspace-write', networkAccess: true, workerEnv,
-    relay: { enabled: true, stateDir, waitSliceMs: 20 } };
-  const makeBroker = () => new RelayBroker({ config, baseConfig: config, ctx,
-    deps: { AppServerClient, Controller } });
+  const config = relayConfig(f, { stateDir, waitSliceMs: 20 }, { networkAccess: true });
+  const makeBroker = () => relayBroker(config, { ctx });
   const oldTurn = { id: oldTurnId, status: 'completed', items: [{ id: 'old-answer', type: 'agentMessage', text: oldText }] };
   const turn = { id: turnId, status, items: noText ? [] : [{ id: 'current-answer', type: 'agentMessage', text }] };
   if (status === 'failed') turn.error = { message: 'CURRENT TURN FAILURE' };
@@ -101,10 +85,7 @@ async function recoveryFixture(t, { status = 'completed', text = 'CURRENT TURN R
     }
     assert.fail('adapter did not finish authoritative recovery');
   };
-  const transcript = () => {
-    const file = path.join(f.codexHome, 'rpc.jsonl');
-    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split(String.fromCharCode(10)).filter(Boolean).map(JSON.parse) : [];
-  };
+  const transcript = () => readTranscript(f);
   const assertNoSubmissions = () => {
     const sent = transcript().filter((entry) => ['thread/start', 'turn/start', 'turn/steer'].includes(entry.method));
     assert.deepEqual(sent, [], 'recovery must not submit another thread, turn or steer');

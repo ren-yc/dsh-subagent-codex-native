@@ -5,9 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
-const { AppServerClient, Controller, fixture, until, delay, plain } = require('./helpers.cjs');
-const { RelayBroker } = require('../relay/broker.cjs');
-const { PRESET_ID } = require('../relay/constants.cjs');
+const { fixture, until, relayHeader, relayConfig, relayBroker, readTranscript } = require('./helpers.cjs');
 const { sessionPersistenceFixture } = require('./session-persistence.cjs');
 
 function setup(t, { policy = true, sessionOnly = false } = {}) {
@@ -15,8 +13,7 @@ function setup(t, { policy = true, sessionOnly = false } = {}) {
   const a = path.join(f.cwd, 'first');
   const b = path.join(f.cwd, 'second');
   fs.mkdirSync(a); fs.mkdirSync(b);
-  const header = { id: 'policy-child', version: 4, createdAt: 1, isSeeded: false, cwd: f.cwd,
-    parentSession: 'lead', origin: 'subagent', delegationDepth: 1, agentPreset: PRESET_ID };
+  const header = relayHeader('policy-child', f.cwd, { parentSession: 'lead', version: 4, createdAt: 1 });
   const persistence = sessionPersistenceFixture(header);
   const session = persistence.session;
   const current = { cwd: a, mode: 'workspace-write', throws: false };
@@ -29,11 +26,8 @@ function setup(t, { policy = true, sessionOnly = false } = {}) {
     get: () => current.cwd, host: () => current.host,
   } };
   const agent = { id: header.id, session, ctx: { get: (name) => services[name] } };
-  const config = { codexBin: process.execPath, launcher: process.execPath,
-    launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')], fixedVersion: '0.179.0',
-    workspaceRoots: [f.cwd], sandbox: 'workspace-write', workerEnv: f.workerEnv,
-    relay: { enabled: true, stateDir: sessionOnly ? undefined : path.join(f.root, 'state'), waitSliceMs: 40 } };
-  const broker = new RelayBroker({ config, recordApi: persistence.recordApi, deps: { AppServerClient, Controller }, ctx: {
+  const config = relayConfig(f, { stateDir: sessionOnly ? undefined : path.join(f.root, 'state'), waitSliceMs: 40 });
+  const broker = relayBroker(config, { recordApi: persistence.recordApi, ctx: {
     get: (name) => name === 'sessions' ? { get: () => session } : name === 'agents' ? { get: () => agent } : undefined,
     on: () => () => {},
   } });
@@ -41,10 +35,7 @@ function setup(t, { policy = true, sessionOnly = false } = {}) {
   const messages = [];
   const step = () => broker.step({ sessionId: header.id, messages, exec: { agent } });
   const send = (text) => messages.push({ id: `message-${messages.length}`, role: 'user', content: [{ type: 'text', text }] });
-  const transcript = () => {
-    const file = path.join(f.codexHome, 'rpc.jsonl');
-    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
-  };
+  const transcript = () => readTranscript(f);
   const settle = async () => { for (let i = 0; i < 40; i++) { const r = await step(); if (!['running', 'uncertain'].includes(r.status)) return r; } throw new Error('policy child did not settle'); };
   return { ...f, a, b, current, services, agent, broker, messages, step, send, transcript, settle };
 }

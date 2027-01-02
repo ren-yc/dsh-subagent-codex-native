@@ -45,14 +45,13 @@ async function loadSessionRecordApi(ctx, logger) {
   }
 }
 
-function recordSignature(state) {
-  const ids = [...state.processedIds];
-  return JSON.stringify({
+function stateRecordBody(state) {
+  return {
     threadId: state.threadId || null,
     durableBound: Boolean(state.durableBound),
     turnsOnThread: state.turnsOnThread || 0,
     lastTurnId: state.lastTurnId || null,
-    processedIds: ids,
+    processedIds: [...state.processedIds],
     processedCount: state.processedCount || 0,
     cancelledInputIds: [...(state.cancelledInputIds || [])],
     interruptPending: Boolean(state.interruptPending),
@@ -61,7 +60,11 @@ function recordSignature(state) {
     phase: state.phase || 'idle',
     finalText: state.finalText || null,
     finalTurnId: state.finalTurnId || null,
-  });
+  };
+}
+
+function recordSignature(state) {
+  return JSON.stringify(stateRecordBody(state));
 }
 
 function cursorSignature(record) {
@@ -481,19 +484,7 @@ class RelayStateStore {
       version: 1,
       sessionId: state.sessionId,
       revision: state.revision,
-      threadId: state.threadId || null,
-      durableBound: Boolean(state.durableBound),
-      turnsOnThread: state.turnsOnThread || 0,
-      lastTurnId: state.lastTurnId || null,
-      processedIds: [...state.processedIds],
-      processedCount: state.processedCount || 0,
-      cancelledInputIds: [...(state.cancelledInputIds || [])],
-      interruptPending: Boolean(state.interruptPending),
-      policyStopPending: Boolean(state.policyStopPending),
-      inflightOp: state.inflightOp || null,
-      phase: state.phase || 'idle',
-      finalText: state.finalText || null,
-      finalTurnId: state.finalTurnId || null,
+      ...stateRecordBody(state),
     };
     this.appendChain = this.sessionDurability.enqueue(
       this.appendChain, state.sessionId, RECORD_TYPE, payload, { guard, force: forceSession },

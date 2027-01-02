@@ -6,9 +6,11 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
+const { RelayBroker } = require('../relay/broker.cjs');
+const { PRESET_ID } = require('../relay/constants.cjs');
 const sourcePath = path.resolve(__dirname, '../index.cjs');
 const source = fs.readFileSync(sourcePath, 'utf8');
-const names = ['AppServerClient', 'Controller', 'validateConfig', 'commandViolatesLocalPathGuard', 'deterministicPathCheck', 'createAuxiliaryReviewer', 'collectTextFromStream', 'parseReviewVerdict', 'hasAdditionalPermissions'];
+const names = ['AppServerClient', 'Controller', 'validateConfig', 'createAuxiliaryReviewer', 'collectTextFromStream'];
 // Test-only access in memory; the shipped module and its exports stay unchanged.
 const sandbox = { require: createRequire(sourcePath), module: { exports: {} }, exports: {}, process, Buffer, URL, setTimeout, clearTimeout, setInterval, clearInterval, AbortController };
 vm.runInNewContext(source + '\nmodule.exports.__test = {' + names.join(',') + '};', sandbox, { filename: sourcePath });
@@ -30,6 +32,43 @@ function fixture() {
   fs.writeFileSync(path.join(cwd, 'hello.txt'), 'fixture');
   const workerEnv = { ...process.env, TMP: workerTmp, TEMP: workerTmp, TMPDIR: workerTmp, CODEX_HOME: codexHome };
   return { root: fs.realpathSync.native(root), cwd: fs.realpathSync.native(cwd), codexHome, outside, workerEnv };
+}
+function relayHeader(id, cwd, overrides = {}) {
+  return { id, parentSession: 'lead-live', cwd, origin: 'subagent', delegationDepth: 1,
+    agentPreset: PRESET_ID, isSeeded: false, ...overrides };
+}
+function relayConfig(f, relay, overrides = {}) {
+  return { codexBin: process.execPath, launcher: process.execPath,
+    launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')], fixedVersion: '0.179.0',
+    workspaceRoots: [f.cwd], workerEnv: f.workerEnv, sandbox: 'workspace-write',
+    relay: { enabled: true, ...relay }, ...overrides };
+}
+function relayBroker(config, options = {}) {
+  return new RelayBroker({ config, baseConfig: config,
+    deps: { AppServerClient: internal.AppServerClient, Controller: internal.Controller }, ...options });
+}
+function userMsg(id, text) {
+  return { id, role: 'user', source: { kind: 'agent-message' }, content: [{ type: 'text', text }] };
+}
+function writeControl(f, value) {
+  fs.writeFileSync(path.join(f.codexHome, 'control.json'), JSON.stringify(value));
+}
+function readTranscript(f) {
+  const file = path.join(f.codexHome, 'rpc.jsonl');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+}
+function withCodexHome(t, f) {
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = f.codexHome;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+  });
+}
+async function collect(stream) {
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return chunks;
 }
 function context(services = {}) {
   const tools = new Map(), logs = [], cleanups = [], injections = [];
@@ -113,8 +152,9 @@ function harness(t, { aux, config: overrides = {} } = {}) {
   if (aux) { auxContext = context(aux.services); auxReviewer = internal.createAuxiliaryReviewer(auxContext.ctx, config, e => auxContext.logs.push(JSON.stringify(e))); auxReviewer.init() ? controller.setAuxReviewer(auxReviewer) : controller.setAuxBroken(auxReviewer, auxReviewer.initError); t.after(() => auxReviewer.dispose()); }
   t.after(() => { controller.dispose(); client.dispose(); process.env.CODEX_HOME = old; });
   return { ...f, config, client, controller, auxContext, auxReviewer,
-    transcript() { const p = path.join(f.codexHome, 'rpc.jsonl'); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []; },
-    control(value) { fs.writeFileSync(path.join(f.codexHome, 'control.json'), JSON.stringify(value)); },
+    transcript() { return readTranscript(f); },
+    control(value) { writeControl(f, value); },
   };
 }
-module.exports = { ...internal, source, sourcePath, plain, delay, until, fixture, context, auxiliary, harness };
+module.exports = { ...internal, source, sourcePath, plain, delay, until, fixture, context, auxiliary, harness,
+  relayHeader, relayConfig, relayBroker, userMsg, writeControl, readTranscript, withCodexHome, collect };

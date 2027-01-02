@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { resolveHookDir, hookBodies, writeHooks, installHooks } = require('../scripts/install-hooks.cjs');
+const { resolveHookDir, hookBodies, installHooks } = require('../scripts/install-hooks.cjs');
 const forbiddenRefs = require('../scripts/forbidden-refs.cjs');
 
 const root = path.resolve(__dirname, '..');

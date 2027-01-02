@@ -3,29 +3,17 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { AppServerClient, Controller, fixture } = require('./helpers.cjs');
+const { AppServerClient, Controller, fixture, relayHeader, relayConfig, relayBroker,
+  userMsg, writeControl, readTranscript, withCodexHome } = require('./helpers.cjs');
 const { RelayBroker } = require('../relay/broker.cjs');
-const { PRESET_ID, TOOL_NAME } = require('../relay/constants.cjs');
+const { TOOL_NAME } = require('../relay/constants.cjs');
 const { sessionPersistenceFixture } = require('./session-persistence.cjs');
 
 function setupBroker(f, header, stateDir, relayOverrides = {}) {
-  const config = {
-    codexBin: process.execPath,
-    launcher: process.execPath,
-    launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')],
-    fixedVersion: '0.179.0',
-    workspaceRoots: [f.cwd],
-    workerEnv: f.workerEnv,
-    sandbox: 'workspace-write',
-    networkAccess: true,
-    relay: { enabled: true, waitSliceMs: 80, stateDir, ...relayOverrides },
-  };
+  const config = relayConfig(f, { waitSliceMs: 80, stateDir, ...relayOverrides }, { networkAccess: true });
   const session = { id: header.id, header };
   const agent = { id: header.id, session, ctx: { get: () => undefined } };
-  const broker = new RelayBroker({
-    config,
-    baseConfig: config,
-    deps: { AppServerClient, Controller },
+  return relayBroker(config, {
     logger: null,
     ctx: {
       get(name) {
@@ -36,16 +24,11 @@ function setupBroker(f, header, stateDir, relayOverrides = {}) {
       on() { return () => {}; },
     },
   });
-  return broker;
-}
-
-function userMsg(id, text) {
-  return { id, role: 'user', source: { kind: 'agent-message' }, content: [{ type: 'text', text }] };
 }
 
 test('Session abort listener observes disposal rejection after a held child lock', async (t) => {
   const f = fixture();
-  const header = makeHeader('event-abort-disposal', f.cwd);
+  const header = relayHeader('event-abort-disposal', f.cwd);
   const events = new Map();
   const persistence = sessionPersistenceFixture(header);
   persistence.ctx.on = (name, callback) => { events.set(name, callback); return () => events.delete(name); };
@@ -69,7 +52,7 @@ test('Session abort listener observes disposal rejection after a held child lock
 
 test('Session abort listener reports unexpected failures rather than discarding them', async (t) => {
   const f = fixture();
-  const header = makeHeader('event-abort-error', f.cwd);
+  const header = relayHeader('event-abort-error', f.cwd);
   const events = new Map();
   const persistence = sessionPersistenceFixture(header);
   persistence.ctx.on = (name, callback) => { events.set(name, callback); return () => events.delete(name); };
@@ -90,7 +73,7 @@ test('disposal fences pending cold recovery without cancellation writes or false
       await t.test(storage + ' pending ' + gateAt, async (st) => {
         const f = fixture();
         const id = 'disposed-recovery-child';
-        const header = makeHeader(id, f.cwd);
+        const header = relayHeader(id, f.cwd);
         const persistence = sessionPersistenceFixture(header);
         const stateDir = storage === 'dual' ? path.join(f.root, 'state') : undefined;
         const config = { codexBin: process.execPath, launcher: process.execPath,
@@ -174,7 +157,7 @@ test('disposal fences pending cold recovery without cancellation writes or false
 test('disposal prevents queued Session state and cancellation mirrors from appending or updating disposed state', async (t) => {
   for (const [dual, cancellation] of [[false, false], [true, false], [false, true], [true, true]]) {
     const f = fixture();
-    const header = makeHeader('disposed-session-mirror', f.cwd);
+    const header = relayHeader('disposed-session-mirror', f.cwd);
     const persistence = sessionPersistenceFixture(header);
     const config = { workspaceRoots: [f.cwd], workerEnv: f.workerEnv,
       relay: { stateDir: dual ? path.join(f.root, 'state') : undefined } };
@@ -209,39 +192,12 @@ function execOf(id, signal) {
   };
 }
 
-function writeControl(f, value) {
-  fs.writeFileSync(path.join(f.codexHome, 'control.json'), JSON.stringify(value));
-}
-
-function readTranscript(f) {
-  const p = path.join(f.codexHome, 'rpc.jsonl');
-  return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
-}
-
 async function driveUntilSettled(broker, id, msgs, max = 40) {
   for (let i = 0; i < max; i += 1) {
     const r = await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
     if (r.status !== 'running' && r.status !== 'uncertain') return r;
   }
   throw new Error('child did not settle within max steps');
-}
-
-function makeHeader(id, cwd) {
-  return {
-    id,
-    parentSession: 'lead-live',
-    cwd,
-    origin: 'subagent',
-    delegationDepth: 1,
-    agentPreset: PRESET_ID,
-    isSeeded: false,
-  };
-}
-
-function withCodexHome(t, f) {
-  const oldCodexHome = process.env.CODEX_HOME;
-  process.env.CODEX_HOME = f.codexHome;
-  t.after(() => { process.env.CODEX_HOME = oldCodexHome; });
 }
 
 function deferred() {
@@ -252,23 +208,11 @@ function deferred() {
 
 test('broker drives a real stdio app-server child thread to completion and repeats on the same thread', async (t) => {
   const f = fixture();
-  const oldCodexHome = process.env.CODEX_HOME;
-  process.env.CODEX_HOME = f.codexHome;
-  const header = {
-    id: 'relay-child-live',
-    parentSession: 'lead-live',
-    cwd: f.cwd,
-    origin: 'subagent',
-    delegationDepth: 1,
-    agentPreset: PRESET_ID,
-    isSeeded: false,
-  };
+  withCodexHome(t, f);
+  const header = relayHeader('relay-child-live', f.cwd);
   const stateDir = path.join(f.root, 'state');
   const broker = setupBroker(f, header, stateDir);
-  t.after(() => {
-    broker.dispose();
-    process.env.CODEX_HOME = oldCodexHome;
-  });
+  t.after(() => broker.dispose());
 
   const msgs = [userMsg('m-1', JSON.stringify({ mode: 'output' }))];
   let first;
@@ -314,8 +258,7 @@ test('broker drives a real stdio app-server child thread to completion and repea
   assert.equal(third.threadId, threadId);
   assert.equal(third.text, 'mock completed');
 
-  const transcript = fs.readFileSync(path.join(f.codexHome, 'rpc.jsonl'), 'utf8')
-    .trim().split('\n').map((line) => JSON.parse(line));
+  const transcript = readTranscript(f);
   assert.equal(transcript.filter((m) => m.method === 'thread/start').length, 1, 'only one Codex thread is ever created');
   assert.ok(transcript.filter((m) => m.method === 'thread/resume').length >= 1, 'restart resumed the existing thread');
   for (const m of transcript.filter((m) => ['thread/start', 'thread/resume', 'turn/start'].includes(m.method))) assert.equal(m.params.approvalPolicy, 'on-request');
@@ -327,22 +270,10 @@ test('broker drives a real stdio app-server child thread to completion and repea
 
 test('broker steers new lead input into an in-progress Codex turn instead of starting a parallel turn', async (t) => {
   const f = fixture();
-  const oldCodexHome = process.env.CODEX_HOME;
-  process.env.CODEX_HOME = f.codexHome;
-  const header = {
-    id: 'relay-child-steer',
-    parentSession: 'lead-live',
-    cwd: f.cwd,
-    origin: 'subagent',
-    delegationDepth: 1,
-    agentPreset: PRESET_ID,
-    isSeeded: false,
-  };
+  withCodexHome(t, f);
+  const header = relayHeader('relay-child-steer', f.cwd);
   const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 60 });
-  t.after(() => {
-    broker.dispose();
-    process.env.CODEX_HOME = oldCodexHome;
-  });
+  t.after(() => broker.dispose());
 
   const msgs = [userMsg('s-1', JSON.stringify({ mode: 'hold' }))];
   const first = await broker.step({ sessionId: header.id, messages: msgs, exec: execOf(header.id) });
@@ -360,30 +291,17 @@ test('broker steers new lead input into an in-progress Codex turn instead of sta
   assert.match(result.text, /steer instruction after hold/);
   assert.equal(broker.getState(header.id).turnsOnThread, 1, 'steer keeps a single Codex turn');
 
-  const transcript = fs.readFileSync(path.join(f.codexHome, 'rpc.jsonl'), 'utf8')
-    .trim().split('\n').map((line) => JSON.parse(line));
+  const transcript = readTranscript(f);
   assert.equal(transcript.filter((m) => m.method === 'turn/start').length, 1);
   assert.equal(transcript.filter((m) => m.method === 'turn/steer').length, 1);
 });
 
 test('aborting a relay tool signal interrupts the Codex turn without hanging', async (t) => {
   const f = fixture();
-  const oldCodexHome = process.env.CODEX_HOME;
-  process.env.CODEX_HOME = f.codexHome;
-  const header = {
-    id: 'relay-child-abort',
-    parentSession: 'lead-live',
-    cwd: f.cwd,
-    origin: 'subagent',
-    delegationDepth: 1,
-    agentPreset: PRESET_ID,
-    isSeeded: false,
-  };
+  withCodexHome(t, f);
+  const header = relayHeader('relay-child-abort', f.cwd);
   const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 5000 });
-  t.after(() => {
-    broker.dispose();
-    process.env.CODEX_HOME = oldCodexHome;
-  });
+  t.after(() => broker.dispose());
 
   // Scenario 1: cancel before turn/start is sent -> turn must NOT start and no
   // orphan Codex turn is left running (so no turn/interrupt is required either).
@@ -423,23 +341,14 @@ test('aborting a relay tool signal interrupts the Codex turn without hanging', a
   assert.equal(broker.getState(header.id).activeTurnId, null);
   await broker.getState(header.id).pendingInterruptPromise;
   await new Promise((resolve) => setTimeout(resolve, 250));
-  const transcript = fs.readFileSync(path.join(f.codexHome, 'rpc.jsonl'), 'utf8')
-    .trim().split('\n').map((line) => JSON.parse(line));
+  const transcript = readTranscript(f);
   assert.equal(transcript.filter((m) => m.method === 'turn/start').length, 1, 'one turn started and then interrupted');
   assert.ok(transcript.filter((m) => m.method === 'turn/interrupt').length >= 1, 'cancel of a running Codex turn must send turn/interrupt');
 });
 
 test('broker rejects steps when a hidden DSH tool is visible to the child', async (t) => {
   const f = fixture();
-  const header = {
-    id: 'relay-child-tools',
-    parentSession: 'lead-live',
-    cwd: f.cwd,
-    origin: 'subagent',
-    delegationDepth: 1,
-    agentPreset: PRESET_ID,
-    isSeeded: false,
-  };
+  const header = relayHeader('relay-child-tools', f.cwd);
   const broker = setupBroker(f, header, path.join(f.root, 'state'));
   t.after(() => broker.dispose());
   await assert.rejects(
@@ -460,7 +369,7 @@ test('steer completion race delivers unsubmitted lead message as a new turn on t
     const f = fixture();
     withCodexHome(t, f);
     const id = `relay-race-${behavior}`;
-    const header = makeHeader(id, f.cwd);
+    const header = relayHeader(id, f.cwd);
     const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 150, rpcTimeoutMs: 300 });
     t.after(() => broker.dispose());
 
@@ -478,6 +387,9 @@ test('steer completion race delivers unsubmitted lead message as a new turn on t
     const steerCalls = transcript.filter((m) => m.method === 'turn/steer');
     const startCalls = transcript.filter((m) => m.method === 'turn/start');
     assert.ok(steerCalls.length >= 1 && steerCalls.length <= 2, `steer attempted cleanly (behavior=${behavior}, count=${steerCalls.length})`);
+    if (behavior === 'complete_then_drop_response') {
+      assert.equal(steerCalls.length, 1, 'undelivered steer is reconciled without resending the RPC');
+    }
     assert.equal(startCalls.length, 2, 'exactly one follow-up turn/start was needed');
     const followUpStart = startCalls[1];
     assert.match(followUpStart.params.input[0].text, /URGENT_LEAD_FOLLOWUP_AFTER_COMPLETION/);
@@ -492,7 +404,7 @@ test('lost steer response where server DID apply steer is reconciled without dup
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-steer-lost-applied';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 120, rpcTimeoutMs: 250 });
   t.after(() => broker.dispose());
 
@@ -516,35 +428,11 @@ test('lost steer response where server DID apply steer is reconciled without dup
   assert.equal(transcript.filter((m) => m.method === 'turn/start').length, 1, 'no fallback turn started for an applied steer');
 });
 
-test('lost steer response where server did NOT deliver is reconciled and delivered via new turn exactly once', async (t) => {
-  const f = fixture();
-  withCodexHome(t, f);
-  const id = 'relay-steer-lost-undelivered';
-  const header = makeHeader(id, f.cwd);
-  const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 120, rpcTimeoutMs: 250 });
-  t.after(() => broker.dispose());
-
-  const msgs = [userMsg('nu-1', JSON.stringify({ mode: 'hold' }))];
-  await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
-
-  // Steer response is dropped AND turn ends without our message (never delivered).
-  writeControl(f, { steerBehavior: 'complete_then_drop_response' });
-  msgs.push(userMsg('nu-2', 'UNDELIVERED_STEER_MUST_SURVIVE'));
-  const result = await driveUntilSettled(broker, id, msgs);
-  writeControl(f, {});
-  assert.equal(result.status, 'completed');
-  const transcript = readTranscript(f);
-  assert.equal(transcript.filter((m) => m.method === 'turn/steer').length, 1);
-  const starts = transcript.filter((m) => m.method === 'turn/start');
-  assert.equal(starts.length, 2, 'one new turn started for the undelivered message');
-  assert.match(starts[1].params.input[0].text, /UNDELIVERED_STEER_MUST_SURVIVE/);
-});
-
 test('uncertain steer (target turn still running, ack lost, no item visible) never blind-resends and reports uncertain', async (t) => {
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-steer-uncertain';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 80, rpcTimeoutMs: 200 });
   t.after(() => broker.dispose());
 
@@ -582,7 +470,7 @@ test('lost turn/start response is reconciled by clientUserMessageId instead of s
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-start-lost';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 100, rpcTimeoutMs: 250 });
   t.after(() => broker.dispose());
 
@@ -602,8 +490,8 @@ test('abort during in-flight steer/turn interrupts Codex, stays aborted, and nex
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-abort-race';
-  const header = makeHeader(id, f.cwd);
-  const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 4000, rpcTimeoutMs: 1000 });
+  const header = relayHeader(id, f.cwd);
+  const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 40, rpcTimeoutMs: 1000 });
   t.after(() => broker.dispose());
 
   const msgs = [userMsg('ab-1', JSON.stringify({ mode: 'hold' }))];
@@ -612,6 +500,7 @@ test('abort during in-flight steer/turn interrupts Codex, stays aborted, and nex
   const tid = first.threadId;
 
   // Start a step that would block for up to 4s, then fire abortChild (as interrupt_agent / turn/end aborted does).
+  broker.waitSliceMs = 4000;
   const p = broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
   setTimeout(() => { void broker.abortChild(id, 'interrupt_agent test'); }, 60).unref?.();
   const r = await p;
@@ -636,7 +525,7 @@ test('corrupt stateDir snapshot for a child fails closed instead of silently sta
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-corrupt-snap';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const b1 = setupBroker(f, header, stateDir, { waitSliceMs: 80 });
   const first = await driveUntilSettled(b1, id, [userMsg('cs-1', 'first task')]);
@@ -660,7 +549,7 @@ test('conflicting threadId between persisted snapshot and Session plugin record 
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-conflict-binding';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const events = [];
   const { ctx, recordApi: fakeRecordApi } = sessionPersistenceFixture(header, events);
@@ -699,7 +588,7 @@ test('consecutive lead messages (including identical text with distinct ids) are
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-order-burst';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 80 });
   t.after(() => broker.dispose());
 
@@ -735,8 +624,8 @@ test('consecutive lead messages (including identical text with distinct ids) are
 test('multiple relay children on one broker stay isolated and never cross-steer', async (t) => {
   const f = fixture();
   withCodexHome(t, f);
-  const h1 = makeHeader('relay-iso-1', f.cwd);
-  const h2 = makeHeader('relay-iso-2', f.cwd);
+  const h1 = relayHeader('relay-iso-1', f.cwd);
+  const h2 = relayHeader('relay-iso-2', f.cwd);
   const liveSessions = new Map([[h1.id, { id: h1.id, header: h1 }], [h2.id, { id: h2.id, header: h2 }]]);
   const liveAgents = new Map([...liveSessions].map(([id, session]) => [id, { id, session, ctx: { get: () => undefined } }]));
   const broker = new RelayBroker({
@@ -794,7 +683,7 @@ test('cancellation between relay tool calls (signal aborted before next step) in
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-gap-abort';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 80 });
   t.after(() => broker.dispose());
 
@@ -820,7 +709,7 @@ test('thread binding survives stateDir deletion via Session plugin records (no r
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-session-record-bind';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const sessionEvents = [];
   const { ctx, recordApi } = sessionPersistenceFixture(header, sessionEvents);
@@ -872,7 +761,7 @@ test('rollout missing on resume fails closed and never silently starts a new thr
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-missing-rollout';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const b1 = setupBroker(f, header, stateDir, { waitSliceMs: 80 });
   t.after(() => b1.dispose());
@@ -896,7 +785,7 @@ test('app-server process crash during turn is reported without hanging and next 
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-crash-recover';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 2500 });
   t.after(() => broker.dispose());
 
@@ -922,7 +811,7 @@ test('cross-process resume never forks a new thread when adapter noteAdapterCall
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-cross-process-exact';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const sessionEvents = [];
   const { ctx, recordApi } = sessionPersistenceFixture(header, sessionEvents);
@@ -987,7 +876,7 @@ test('abort during an unconfirmed steer never re-ignites pre-stop undelivered wo
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-stop-no-reignite';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 80, rpcTimeoutMs: 200 });
   t.after(() => broker.dispose());
 
@@ -1031,7 +920,7 @@ test('Stop while a submission is waiting for durable intent prevents both start 
     const f = fixture();
     withCodexHome(t, f);
     const id = `relay-stop-durable-${kind}`;
-    const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+    const broker = setupBroker(f, relayHeader(id, f.cwd), path.join(f.root, 'state'));
     t.after(() => broker.dispose());
     const msgs = [userMsg('gate-original', JSON.stringify({ mode: 'hold' }))];
     if (kind === 'steer') {
@@ -1072,7 +961,7 @@ test('a failed durable intent blocks start and steer RPCs and leaves the instruc
     const f = fixture();
     withCodexHome(t, f);
     const id = `relay-no-durable-${kind}`;
-    const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+    const broker = setupBroker(f, relayHeader(id, f.cwd), path.join(f.root, 'state'));
     t.after(() => broker.dispose());
     const msgs = [userMsg('durable-original', kind === 'steer' ? JSON.stringify({ mode: 'hold' }) : 'RUN_ONLY_AFTER_DURABILITY')];
     if (kind === 'steer') {
@@ -1105,7 +994,7 @@ test('late successful turn start cannot overwrite cancellation or duplicate the 
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-late-start-fence';
-  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+  const broker = setupBroker(f, relayHeader(id, f.cwd), path.join(f.root, 'state'));
   t.after(() => broker.dispose());
   const runtime = broker.ensureRuntime(id);
   const start = runtime.controller.startTurnForThread.bind(runtime.controller);
@@ -1141,7 +1030,7 @@ test('reconciliation budget failure retains its inflight operation across recove
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-budget-retains-intent';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const broker = setupBroker(f, header, stateDir, { rpcTimeoutMs: 200, uncertainBudgetMs: 1000 });
   t.after(() => broker.dispose());
@@ -1178,7 +1067,7 @@ test('cancelled uncertain input stays consumed after cold recovery while fresh i
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-cold-stop-tombstone';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const broker = setupBroker(f, header, stateDir, { rpcTimeoutMs: 200 });
   t.after(() => broker.dispose());
@@ -1210,7 +1099,7 @@ test('abort requests flush cancellation state and surface a persistence failure 
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-stop-persist-error';
-  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+  const broker = setupBroker(f, relayHeader(id, f.cwd), path.join(f.root, 'state'));
   t.after(() => broker.dispose());
   await broker.step({ sessionId: id, messages: [userMsg('stop-save', JSON.stringify({ mode: 'hold' }))], exec: execOf(id) });
   let flushRequested = false;
@@ -1230,7 +1119,7 @@ test('unconfirmed Stop persists pending cancellation before waiting and holds fr
     withCodexHome(t, f);
     const id = `relay-stop-unconfirmed-${behavior}`;
     const stateDir = path.join(f.root, 'state');
-    const broker = setupBroker(f, makeHeader(id, f.cwd), stateDir, { rpcTimeoutMs: 200 });
+    const broker = setupBroker(f, relayHeader(id, f.cwd), stateDir, { rpcTimeoutMs: 200 });
     t.after(() => broker.dispose());
     const msgs = [userMsg('unconfirmed-original', JSON.stringify({ mode: 'hold' }))];
     const first = await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
@@ -1284,7 +1173,7 @@ test('a hanging stop request reaches its bounded confirmation deadline without c
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-stop-deadline';
-  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+  const broker = setupBroker(f, relayHeader(id, f.cwd), path.join(f.root, 'state'));
   t.after(() => broker.dispose());
   const msgs = [userMsg('stop-deadline', JSON.stringify({ mode: 'hold' }))];
   await broker.step({ sessionId: id, messages: msgs, exec: execOf(id) });
@@ -1307,7 +1196,7 @@ test('Stop before the first thread binding survives cold recovery and only fresh
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-stop-before-binding';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const broker = setupBroker(f, header, stateDir);
   t.after(() => broker.dispose());
@@ -1335,7 +1224,7 @@ test('Stop persists before a pending first thread response and does not cancel l
     const f = fixture();
     withCodexHome(t, f);
     const id = `relay-stop-pending-bind-${source}`;
-    const header = makeHeader(id, f.cwd);
+    const header = relayHeader(id, f.cwd);
     const stateDir = path.join(f.root, 'state');
     const broker = setupBroker(f, header, stateDir);
     t.after(() => broker.dispose());
@@ -1390,7 +1279,7 @@ test('Stop persists before a pending first thread response and does not cancel l
 test('a relay Session stopped before its first adapter call persists cancellation without a broker state', async (t) => {
   const f = fixture();
   const id = 'relay-stop-before-adapter';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const broker = setupBroker(f, header, stateDir);
   t.after(() => broker.dispose());
@@ -1411,7 +1300,7 @@ test('adapter metadata cannot overwrite a newer Session cursor before hydration 
   for (const hasIntermediateRevision of [false, true]) {
     const f = fixture();
     const id = 'relay-stale-snapshot';
-    const header = makeHeader(id, f.cwd);
+    const header = relayHeader(id, f.cwd);
     const stateDir = path.join(f.root, 'state');
     fs.mkdirSync(stateDir);
     fs.writeFileSync(path.join(stateDir, id + '.json'), JSON.stringify({ sessionId: id, threadId: 'original-thread', revision: 5, processedIds: ['stale-input'] }));
@@ -1438,7 +1327,7 @@ test('a relay step queued before Stop cannot submit after the active step releas
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-stop-queued-step';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const broker = setupBroker(f, header, stateDir);
   t.after(() => broker.dispose());
@@ -1475,7 +1364,7 @@ test('a relay step queued before Stop cannot submit after the active step releas
 test('separate DSH turns stopped before a tool call each persist their current Session inputs', async (t) => {
   const f = fixture();
   const id = 'relay-repeated-early-stop';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const broker = setupBroker(f, header, stateDir);
   t.after(() => broker.dispose());
@@ -1505,7 +1394,7 @@ test('separate DSH turns stopped before a tool call each persist their current S
 test('Stop discovers and interrupts a newer server turn when its start response was lost', async (t) => {
   const f = fixture();
   const id = 'relay-stop-stale-turn';
-  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+  const broker = setupBroker(f, relayHeader(id, f.cwd), path.join(f.root, 'state'));
   t.after(() => broker.dispose());
   const state = broker.ensureSession(id);
   Object.assign(state, { threadId: 'bound-thread', lastTurnId: 'previous-turn', turnsOnThread: 1, loadedFromStore: true, inflightOp: { kind: 'start', messageIds: ['lost-start'] } });
@@ -1528,7 +1417,7 @@ test('Stop discovers and interrupts a newer server turn when its start response 
 test('a timed-out Stop confirmation cannot issue another RPC after fresh work is admitted', async (t) => {
   const f = fixture();
   const id = 'relay-stop-late-confirmation';
-  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'), { rpcTimeoutMs: 20 });
+  const broker = setupBroker(f, relayHeader(id, f.cwd), path.join(f.root, 'state'), { rpcTimeoutMs: 20 });
   t.after(() => broker.dispose());
   const state = broker.ensureSession(id);
   Object.assign(state, { threadId: 'bound-thread', lastTurnId: 'old-turn', turnsOnThread: 1, interruptPending: true });
@@ -1547,7 +1436,7 @@ test('a confirmed bound Stop remains aborted after cold recovery without new inp
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-stopped-terminal-recovery';
-  const header = makeHeader(id, f.cwd);
+  const header = relayHeader(id, f.cwd);
   const stateDir = path.join(f.root, 'state');
   const broker = setupBroker(f, header, stateDir);
   t.after(() => broker.dispose());
@@ -1568,7 +1457,7 @@ test('real stdio relay workers deny command and file approvals without auxiliary
   const f = fixture();
   withCodexHome(t, f);
   const id = 'relay-auxiliary-free';
-  const broker = setupBroker(f, makeHeader(id, f.cwd), path.join(f.root, 'state'));
+  const broker = setupBroker(f, relayHeader(id, f.cwd), path.join(f.root, 'state'));
   t.after(() => broker.dispose());
   const messages = [];
   for (const method of ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'execCommandApproval', 'applyPatchApproval']) {

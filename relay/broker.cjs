@@ -16,10 +16,6 @@ const {
   reconcileInflightOp,
 } = require('./reconcile.cjs');
 
-function isTerminalWorkerStatus(status) {
-  return status === 'completed' || status === 'failed' || status === 'interrupted' || status === 'aborted' || status === 'error';
-}
-
 function cleanFinalText(report) {
   if (report && typeof report.latest_message === 'string' && report.latest_message.trim()) {
     return report.latest_message;
@@ -231,7 +227,6 @@ class RelayBroker {
       abortRequested: false,
       generation: 0,
       loadedFromStore: false,
-      lastPrompt: '',
       finalText: null,
       finalTurnId: null,
       policyEpoch: 0,
@@ -288,7 +283,6 @@ class RelayBroker {
     state.finalText = loaded.finalText ?? null;
     state.finalTurnId = loaded.finalTurnId ?? null;
     state.lastResult = loaded.lastResult ?? null;
-    state.revision = Math.max(state.revision || 0, loaded.revision || 0);
     // Preserve durable terminal status; active server state is rechecked by step.
     if (loaded.restored && !state.abortRequested) state.phase = loaded.phase;
     state.loadedFromStore = true;
@@ -1051,7 +1045,6 @@ class RelayBroker {
         state.activeTurnId = turnId;
         state.lastTurnId = turnId;
         state.phase = 'running';
-        state.lastPrompt = text;
         this.store.persist(state).catch(() => {});
         return turnId;
       }
@@ -1074,7 +1067,6 @@ class RelayBroker {
         state.activeTurnId = turnId;
         state.lastTurnId = turnId;
         state.phase = 'running';
-        state.lastPrompt = text;
         this.store.persist(state).catch(() => {});
         return turnId;
       }
@@ -1109,7 +1101,6 @@ class RelayBroker {
     state.activeTurnId = turnId;
     state.lastTurnId = turnId;
     state.phase = 'running';
-    state.lastPrompt = text;
     this.ensureDurableBound(state);
     this.store.persist(state).catch(() => {});
     return turnId;
@@ -1468,13 +1459,7 @@ class RelayBroker {
               state.finalText = state.finalText || cleanFinalText(report);
               continue;
             }
-            if (!unsubmitted.length || startAttempts >= 2) {
-              if (!unsubmitted.length) return await this.finishStepSnapshot(state, report, signal);
-              state.activeTurnId = null;
-              state.phase = report.status === 'completed' ? 'completed' : state.phase;
-              state.finalText = cleanFinalText(report);
-              continue;
-            }
+            if (!unsubmitted.length) return await this.finishStepSnapshot(state, report, signal);
             state.activeTurnId = null;
             state.phase = report.status === 'completed' ? 'completed' : state.phase;
             state.finalText = cleanFinalText(report);
@@ -1903,8 +1888,4 @@ function stateIndexToken(p, i) {
   return `${i}:${String(p.text || '').slice(0, 32)}`;
 }
 
-function steerStateShouldYield(state, signal) {
-  return Boolean(signal?.aborted || state.abortRequested);
-}
-
-module.exports = { RelayBroker, isTerminalWorkerStatus };
+module.exports = { RelayBroker };

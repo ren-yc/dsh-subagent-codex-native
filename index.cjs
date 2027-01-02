@@ -354,13 +354,13 @@ function extractCandidatePaths(commandText, baseCwd) {
     const hasTraversal = raw.includes('..');
     const looksPathish = /[\\/]/.test(raw) && !/^[A-Za-z][\w+.-]*:/.test(raw);
     if (isWinDrive || isUnc || isPosixRoot || isExplicitRel || (hasTraversal && /^[\w.\\/-]+$/.test(raw)) || looksPathish) {
-      if (isWinDrive) candidates.push({ path: path.resolve(raw.replace(/\//g, '\\')), explicitOutsideCheck: true });
-      else if (isUnc) candidates.push({ path: raw, explicitOutsideCheck: true });
-      else if (isPosixRoot) candidates.push({ path: path.resolve(raw), explicitOutsideCheck: true });
+      if (isWinDrive) candidates.push({ path: path.resolve(raw.replace(/\//g, '\\')) });
+      else if (isUnc) candidates.push({ path: raw });
+      else if (isPosixRoot) candidates.push({ path: path.resolve(raw) });
       else if (process.platform === 'win32' && raw.startsWith('/') && /^\/[A-Za-z0-9_.-]+\//.test(raw) && !/[()[\]{}=]/.test(raw)) {
-        candidates.push({ path: path.win32.resolve(baseCwd || 'C:\\', raw), explicitOutsideCheck: true });
+        candidates.push({ path: path.win32.resolve(baseCwd || 'C:\\', raw) });
       } else {
-        candidates.push({ path: path.resolve(baseCwd || process.cwd(), raw), explicitOutsideCheck: true });
+        candidates.push({ path: path.resolve(baseCwd || process.cwd(), raw) });
       }
     }
   }
@@ -1079,9 +1079,6 @@ function createAuxiliaryReviewer(ctx, config, onAudit) {
 // ---------------------------------------------------------------------------
 // Per-thread locks: SEPARATE load lock vs turn-execution mutex, and abort-aware!
 // ---------------------------------------------------------------------------
-function createLockChainMap() {
-  return new Map();
-}
 function acquireKeyedLock(map, key, fn, signal) {
   if (signal?.aborted) return Promise.reject(signal.reason || new Error('aborted'));
   const prev = map.get(key) || Promise.resolve();
@@ -1158,8 +1155,8 @@ class Controller {
     this.requests = new Map();       // user-input requestId -> entry
     this.pendingApprovals = new Map(); // approval requestId -> { rawId, threadId, turnId, abortCtrl, proc, gen, resolved, method }
     this.nextReq = 1;
-    this.turnLocks = createLockChainMap();  // per-thread mutex for starting a turn (NOT held across user-input wait!)
-    this.loadLocks = createLockChainMap();  // per-thread mutex ONLY for resume/dedupe load
+    this.turnLocks = new Map();  // per-thread mutex for starting a turn (NOT held across user-input wait!)
+    this.loadLocks = new Map();  // per-thread mutex ONLY for resume/dedupe load
     this._reviewChains = new Map();
 
     this.client.onEvent((ev) => this.onEvent(ev));
@@ -1682,9 +1679,7 @@ class Controller {
       if (isNonEmptyString(clientUserMessageId)) params.clientUserMessageId = clientUserMessageId;
 
       let r;
-      let turnStartSent = false;
       try {
-        turnStartSent = true;
         r = await this.client.call('turn/start', params, timeoutMs, signal, (method, payload) => {
           this.lifetimeCtrl.signal.throwIfAborted();
           sendGuard?.(method, payload);
@@ -1692,7 +1687,7 @@ class Controller {
         });
       } catch (err) {
         this.lifetimeCtrl.signal.throwIfAborted();
-        if (signal?.aborted && turnStartSent) {
+        if (signal?.aborted) {
           // This call held the turn lock and verified the thread idle before sending. If the server did start
           // a turn despite the lost/aborted response, interrupt only that newly started turn.
           try {
@@ -2513,21 +2508,13 @@ function apply(ctx, rawConfig) {
     },
   });
   if (relayHandle) {
-    const originalSetAux = controller.setAuxReviewer.bind(controller);
-    controller.setAuxReviewer = (reviewer) => {
-      originalSetAux(reviewer);
-      relayHandle.shareAuxToWorkers();
-    };
-    const originalSetBroken = controller.setAuxBroken.bind(controller);
-    controller.setAuxBroken = (reviewer, error) => {
-      originalSetBroken(reviewer, error);
-      relayHandle.shareAuxToWorkers();
-    };
-    const originalClearAux = controller.clearAuxReviewer.bind(controller);
-    controller.clearAuxReviewer = (reviewer) => {
-      originalClearAux(reviewer);
-      relayHandle.shareAuxToWorkers();
-    };
+    for (const name of ['setAuxReviewer', 'setAuxBroken', 'clearAuxReviewer']) {
+      const original = controller[name].bind(controller);
+      controller[name] = (...args) => {
+        original(...args);
+        relayHandle.shareAuxToWorkers();
+      };
+    }
   }
   const wsDesc = config.workspaceRoots.join(', ');
 

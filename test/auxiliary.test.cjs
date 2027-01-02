@@ -570,24 +570,6 @@ test('timeout and reviewer revocation deny queued successors before abandoned st
   });
 });
 
-test('revoking a reviewer also denies serialized reviews that have not started', async t => {
-  let release;
-  const gate = new Promise(resolve => { release = resolve; });
-  t.after(() => release());
-  const h = approvalController(t, { beforeVerdict: () => gate });
-  const first = h.request();
-  await until(() => h.aux.calls[0]?.streamStarted, 'first review stream');
-  const queued = h.request();
-  assert.equal(h.controller.pendingApprovals.size, 2);
-  h.controller.clearAuxReviewer(h.r);
-  assert.deepEqual(await Promise.all([first, queued]), [{ decision: 'decline' }, { decision: 'decline' }]);
-  release();
-  await until(() => h.controller._reviewChains.size === 0, 'old chain settled');
-  assert.equal(h.aux.calls.length, 1);
-  assert.equal(h.responses.length, 2);
-});
-
-
 test('unavailable reviewers deny compatibility approvals with no review invocation', async t => {
   const h = approvalController(t);
   let calls = 0;

@@ -6,28 +6,21 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
 const { Writable } = require('node:stream');
-const { AppServerClient, Controller, fixture, plain, until } = require('./helpers.cjs');
+const { AppServerClient, Controller, fixture, plain, until, relayHeader, relayConfig, relayBroker,
+  userMsg, readTranscript, collect } = require('./helpers.cjs');
 const { RelayBroker } = require('../relay/broker.cjs');
 const { RelayLlmAdapter } = require('../relay/adapter.cjs');
 const toolsPlugin = require('../relay/tools.cjs');
-const { MODEL, PRESET_ID, PROVIDER, SERVICE_NAME, TOOL_NAME } = require('../relay/constants.cjs');
-
-async function collect(stream) {
-  const chunks = [];
-  for await (const chunk of stream) chunks.push(chunk);
-  return chunks;
-}
+const { MODEL, PROVIDER, SERVICE_NAME, TOOL_NAME } = require('../relay/constants.cjs');
 
 async function questionRelay(t, { install, failure } = {}) {
   const f = fixture();
-  const header = { id: 'question-child', parentSession: 'question-lead', cwd: f.cwd,
-    origin: 'subagent', delegationDepth: 1, agentPreset: PRESET_ID, isSeeded: false };
+  const header = relayHeader('question-child', f.cwd, { parentSession: 'question-lead' });
   const task = { mode: 'question', questions: [
     { id: 'choice', question: 'Which option?', options: [{ label: 'Exact label' }], isOther: false },
     { id: 'secret', question: 'Synthetic secret?', isSecret: true },
   ] };
-  const messages = [{ id: 'question-task', role: 'user', source: { kind: 'agent-message' },
-    content: [{ type: 'text', text: JSON.stringify(task) }] }];
+  const messages = [userMsg('question-task', JSON.stringify(task))];
   const session = { id: header.id, header, deriveMessages: () => messages, ownEvents: () => [] };
   const agent = { id: header.id, session, ctx: { get: () => undefined } };
   let attempts = 0;
@@ -85,11 +78,8 @@ async function questionRelay(t, { install, failure } = {}) {
     ctx.tools.setRoot(new NativeToolRegistry());
     llm = ctx.get('llm');
   }
-  const config = { codexBin: process.execPath, launcher: process.execPath, fixedVersion: '0.179.0',
-    launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')], workerEnv: f.workerEnv,
-    workspaceRoots: [f.cwd], sandbox: 'workspace-write', networkAccess: true,
-    relay: { enabled: true, waitSliceMs: 30, stateDir: path.join(f.root, 'relay-state') } };
-  const broker = new RelayBroker({ config, baseConfig: config, ctx, deps: { AppServerClient, Controller: QuestionController } });
+  const config = relayConfig(f, { waitSliceMs: 30, stateDir: path.join(f.root, 'relay-state') }, { networkAccess: true });
+  const broker = relayBroker(config, { ctx, deps: { AppServerClient, Controller: QuestionController } });
   t.after(() => { broker.dispose(); for (const cleanup of cleanups.reverse()) cleanup(); });
   const adapter = new RelayLlmAdapter({ broker });
   if (install) {
@@ -129,7 +119,7 @@ async function questionRelay(t, { install, failure } = {}) {
       // Re-polling settled work must not deliver another empty response.
       await broker.step({ sessionId: header.id, messages, exec: { agent } });
       assert.equal(attempts, 1);
-      const transcript = fs.readFileSync(path.join(f.codexHome, 'rpc.jsonl'), 'utf8').trim().split(String.fromCharCode(10)).map(JSON.parse);
+      const transcript = readTranscript(f);
       assert.deepEqual(transcript.filter((entry) => entry.result?.answers).map((entry) => entry.result), [{ answers: {} }]);
       return;
     }

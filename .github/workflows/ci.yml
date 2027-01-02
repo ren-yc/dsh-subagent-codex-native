@@ -37,13 +37,10 @@ jobs:
       - name: Install (npm ci)
         run: npm ci
 
-      - name: Run tests
-        run: npm test
-
       - name: Check forbidden references
         run: node scripts/forbidden-refs.cjs --tree
 
-      - name: Check packed files
+      - name: Run tests and check packed files
         shell: bash
         run: |
           set -euo pipefail

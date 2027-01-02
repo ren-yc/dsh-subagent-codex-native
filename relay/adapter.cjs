@@ -40,10 +40,6 @@ function titleFromRequest(options) {
   return Array.from(text).slice(0, 40).join('');
 }
 
-function formatToolResultForAdapter(value) {
-  return JSON.stringify(value || {});
-}
-
 function assertRelayRoute(route, expected) {
   if (route?.provider !== expected.provider || route?.model !== expected.model) {
     throw new Error(`codex-native-relay: unsupported model route "${String(route?.provider)}/${String(route?.model)}"; relay child sessions do not support model switching. Restore "${expected.provider}/${expected.model}" in this child's model selector before continuing.`);
@@ -293,4 +289,4 @@ class RelayLlmAdapter {
   }
 }
 
-module.exports = { RelayLlmAdapter, assertRelayRoute, contentText, lastUserText, formatToolResultForAdapter };
+module.exports = { RelayLlmAdapter, assertRelayRoute, contentText, lastUserText };

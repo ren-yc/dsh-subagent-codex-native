@@ -15,9 +15,6 @@ function classifyRpcFailure(err, signal, kind) {
   if (kind === 'start' && err?.turnStartedByThisCall) return 'confirmed-start';
   if (kind === 'steer' && err?.steerRpcSent !== true) return 'rejected';
   if (kind === 'start' && err?.turnRpcSent !== true) return 'rejected';
-  if (signal?.aborted || err?.name === 'AbortError') return 'ambiguous';
-  const msg = String(err?.message || err || '');
-  if (/timed out|exited|stdin closed|ECONNRESET|EPIPE|socket|aborted|cancelled/i.test(msg)) return 'ambiguous';
   return 'ambiguous';
 }
 
