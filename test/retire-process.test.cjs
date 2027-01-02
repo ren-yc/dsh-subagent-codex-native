@@ -177,7 +177,7 @@ function gitOptions() {
 }
 
 function powershellProbe(pid = 4242) {
-  return `try { $p = Get-Process -Id ${pid} -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') { 'MISSING' } else { 'ERROR' }; exit }; try { [string]$p.StartTime.ToFileTimeUtc() } catch { 'ERROR' }`;
+  return `try { $p = [System.Diagnostics.Process]::GetProcessById(${pid}) } catch { if ($_.Exception.GetBaseException() -is [System.ArgumentException]) { 'MISSING' } else { 'ERROR:lookup' }; exit }; try { [string]$p.StartTime.ToFileTimeUtc() } catch { 'ERROR:start-time' } finally { $p.Dispose() }`;
 }
 
 test('test guard rejects broad, shell-enabled and unnormalized identity probes without launching a subprocess', () => {
@@ -186,6 +186,9 @@ test('test guard rejects broad, shell-enabled and unnormalized identity probes w
   const ps = ['-o', 'lstart=', '-p', '4242'];
   for (const [command, args, options] of [
     ['powershell', [...powershell.slice(0, 3), powershell[3] + '; Write-Output extra'], {}],
+    ['powershell', [...powershell.slice(0, 3), powershellProbe('4242); Write-Output extra; (4242')], {}],
+    ['powershell', [...powershell.slice(0, 3), powershellProbe('0')], {}],
+    ['powershell', [...powershell.slice(0, 3), powershellProbe('0042')], {}],
     ['pwsh', [...powershell, '-NoExit'], {}],
     ['powershell', ['-Command', powershell[3], '-NoProfile', '-NonInteractive'], {}],
     ['powershell', powershell, { shell: true }],

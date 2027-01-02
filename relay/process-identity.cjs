@@ -14,6 +14,52 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const VALID_PLATFORMS = new Set(['linux', 'win32', 'darwin', 'freebsd', 'openbsd', 'netbsd']);
 
+function runWindowsProbe(command, args, options) {
+  return new Promise((resolve, reject) => {
+    let child, settled = false, stdoutBytes = 0, stderrBytes = 0;
+    const finish = (error, stdout, stderr) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) {
+        error.stdoutBytes ??= stdoutBytes;
+        error.stderrBytes ??= stderrBytes;
+        reject(error);
+      }
+      else resolve({ stdout, stderr });
+    };
+    const stop = (error) => {
+      if (settled) return;
+      // Do not wait for close: inherited pipe handles can outlive the process.
+      try { error.killed = child?.kill('SIGKILL') === true; } catch { error.killed = false; }
+      error.signal = 'SIGKILL';
+      error.stdoutBytes = stdoutBytes;
+      error.stderrBytes = stderrBytes;
+      for (const stream of [child?.stdin, child?.stdout, child?.stderr]) stream?.destroy();
+      child?.unref();
+      finish(error);
+    };
+    const timer = setTimeout(() => stop(Object.assign(new Error('Windows identity probe timed out'),
+      { code: 'ETIMEDOUT' })), options.timeout);
+    try {
+      const { timeout, ...execOptions } = options;
+      child = execFile(command, args, execOptions, finish);
+      child.stdout?.on('data', data => { stdoutBytes += Buffer.byteLength(data); });
+      child.stderr?.on('data', data => { stderrBytes += Buffer.byteLength(data); });
+      child.stdin?.on('error', stop);
+      // NonInteractive does not close the redirected input pipe. PowerShell
+      // must see EOF even when the caller only reads its output.
+      child.stdin?.end();
+    } catch (error) { stop(error); }
+  });
+}
+
+function reportWindowsProbe(options, details) {
+  // Only fixed labels, counts and OS error codes leave the probe; never print
+  // scripts, paths, environment values or raw stdout/stderr.
+  try { options.onDiagnostic?.(details); } catch {}
+}
+
 function validStartToken(platform, token) {
   if (typeof token !== 'string') return false;
   if (platform === 'linux') return /^(?:0|[1-9]\d*)$/.test(token);
@@ -77,28 +123,46 @@ async function probeStartTime(pid, options) {
       return { status: 'error' };
     }
   }
-  const run = options.execFile || execFileAsync;
   if (platform === 'win32') {
+    const run = options.execFile || runWindowsProbe;
     const powershell = options.powershellPath
       || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const script = `try { $p = Get-Process -Id ${pid} -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') { 'MISSING' } else { 'ERROR' }; exit }; try { [string]$p.StartTime.ToFileTimeUtc() } catch { 'ERROR' }`;
-    // Cold PowerShell startup can exceed the POSIX probe budget on busy hosts.
-    // Retry one timeout, but never trust partial stdout from a failed command.
+    const script = `try { $p = [System.Diagnostics.Process]::GetProcessById(${pid}) } catch { if ($_.Exception.GetBaseException() -is [System.ArgumentException]) { 'MISSING' } else { 'ERROR:lookup' }; exit }; try { [string]$p.StartTime.ToFileTimeUtc() } catch { 'ERROR:start-time' } finally { $p.Dispose() }`;
+    // Avoid cmdlet module discovery and retry one bounded timeout. A timed-out
+    // process never supplies an identity, even if it already wrote a token.
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      const started = performance.now();
+      const diagnostic = { probe: 'windows-powershell', attempt: attempt + 1, timeoutMs: timeout };
       try {
         const out = await run(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
-          encoding: 'utf8', timeout, windowsHide: true,
+          encoding: 'utf8', timeout, windowsHide: true, maxBuffer: 4096,
         });
         const value = String(typeof out === 'string' ? out : out?.stdout || '').trim();
+        const status = value === 'MISSING' ? 'missing' : validStartToken(platform, value) ? 'ok' : 'error';
+        const output = status === 'ok' ? 'filetime'
+          : ['MISSING', 'ERROR', 'ERROR:lookup', 'ERROR:start-time', ''].includes(value) ? value || 'empty' : 'invalid';
+        reportWindowsProbe(options, { ...diagnostic, status, output,
+          durationMs: Math.round(performance.now() - started),
+          stderrBytes: Buffer.byteLength(typeof out === 'string' ? '' : String(out?.stderr || '')) });
         if (value === 'MISSING') return { status: 'missing' };
-        return validStartToken(platform, value) ? { status: 'ok', token: value } : { status: 'error' };
+        return status === 'ok' ? { status: 'ok', token: value } : { status: 'error' };
       } catch (error) {
-        const timedOut = error?.killed === true && error?.signal === 'SIGTERM' && error?.code == null;
+        const timedOut = error?.code === 'ETIMEDOUT'
+          || (error?.killed === true && error?.signal === 'SIGTERM' && error?.code == null);
+        const code = Number.isInteger(error?.code) ? error.code
+          : ['ETIMEDOUT', 'ENOENT', 'EACCES', 'EPERM', 'EPIPE', 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'].includes(error?.code)
+            ? error.code : 'other';
+        reportWindowsProbe(options, { ...diagnostic, status: 'error', reason: timedOut ? 'timeout' : 'command-failed',
+          durationMs: Math.round(performance.now() - started), code, killed: error?.killed === true,
+          signal: ['SIGTERM', 'SIGKILL'].includes(error?.signal) ? error.signal : null,
+          stdoutBytes: error?.stdoutBytes ?? Buffer.byteLength(String(error?.stdout || '')),
+          stderrBytes: error?.stderrBytes ?? Buffer.byteLength(String(error?.stderr || '')) });
         if (!timedOut) return { status: 'error' };
       }
     }
     return { status: 'error' };
   }
+  const run = options.execFile || execFileAsync;
   try {
     const out = await run('ps', ['-o', 'lstart=', '-p', String(pid)], {
       encoding: 'utf8', timeout, windowsHide: true, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
@@ -143,7 +207,7 @@ async function inspectProcessIdentity(identity, options = {}) {
   if (exists !== true) return 'unknown';
   const probe = await probeStartTime(identity.pid, { ...options, platform });
   if (probe.status === 'missing') {
-    // Windows distinguishes a missing PID from other Get-Process failures.
+    // Windows distinguishes a missing PID from other process query failures.
     // An inaccessible/missing /proc mount is not evidence of process exit.
     return platform === 'win32' || (options.processExists || pidExists)(identity.pid) === false ? 'gone' : 'unknown';
   }

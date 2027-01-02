@@ -45,8 +45,8 @@ cp.spawn = function(command, args = [], options = {}) {
 };
 cp.spawnSync = () => { throw new Error('Unexpected binary probe in tests; use the mock launcher'); };
 cp.exec = cp.execSync = cp.fork = () => { throw new Error('Unexpected child process'); };
-const POWERSHELL_PROBE_PREFIX = 'try { $p = Get-Process -Id ';
-const POWERSHELL_PROBE_SUFFIX = " -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') { 'MISSING' } else { 'ERROR' }; exit }; try { [string]$p.StartTime.ToFileTimeUtc() } catch { 'ERROR' }";
+const POWERSHELL_PROBE_PREFIX = 'try { $p = [System.Diagnostics.Process]::GetProcessById(';
+const POWERSHELL_PROBE_SUFFIX = ") } catch { if ($_.Exception.GetBaseException() -is [System.ArgumentException]) { 'MISSING' } else { 'ERROR:lookup' }; exit }; try { [string]$p.StartTime.ToFileTimeUtc() } catch { 'ERROR:start-time' } finally { $p.Dispose() }";
 function identityProbe(command, args = [], options = {}) {
   if (typeof command !== 'string' || !Array.isArray(args) || args.length !== 4 || options?.shell) return false;
   if (/(?:^|[\\/])(?:powershell|pwsh)(?:\.exe)?$/i.test(command)) {

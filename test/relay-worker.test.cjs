@@ -971,7 +971,13 @@ async function assertDelayedColdRestart(t, legacyIdentity) {
   writeControl(f, { acceptStartGate: true });
   const original = setupBroker(f, header, stateDir, { rpcTimeoutMs: 120 });
   t.after(() => original.dispose());
-  original.processIdentity = realProcessIdentity;
+  const probeOptions = { onDiagnostic(details) {
+    if (details.status !== 'ok') t.diagnostic('process identity probe: ' + JSON.stringify(details));
+  } };
+  const identity = { ...realProcessIdentity,
+    captureProcessIdentity: pid => realProcessIdentity.captureProcessIdentity(pid, probeOptions),
+    inspectProcessIdentity: value => realProcessIdentity.inspectProcessIdentity(value, probeOptions) };
+  original.processIdentity = identity;
   assert.equal((await original.step({ sessionId: id, messages, exec: execOf(id) })).status, 'uncertain');
   const originalState = original.getState(id);
   const threadId = originalState.threadId;
@@ -990,7 +996,7 @@ async function assertDelayedColdRestart(t, legacyIdentity) {
 
   const restarted = setupBroker(f, header, stateDir, { rpcTimeoutMs: 120 });
   t.after(() => restarted.dispose());
-  restarted.processIdentity = realProcessIdentity;
+  restarted.processIdentity = identity;
   const pending = await restarted.step({ sessionId: id, messages, exec: execOf(id) });
   assert.equal(pending.status, 'uncertain');
   const pendingState = restarted.getState(id);
