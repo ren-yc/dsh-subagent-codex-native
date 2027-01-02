@@ -3,10 +3,12 @@ require('./guard.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { RelayBroker } = require('../relay/broker.cjs');
-const { AppServerClient, Controller, relayHeader, userMsg } = require('./helpers.cjs');
+const { AppServerClient, Controller, fixture, relayHeader, userMsg } = require('./helpers.cjs');
 
 function startFixture(t) {
-  const cwd = process.cwd();
+  // Use a realpath-normalized workspace so Windows 8.3 short temp paths in CI
+  // still match the configured workspace root.
+  const cwd = fixture().cwd;
   const header = relayHeader('cancel-start-child', cwd);
   const messages = [userMsg('stopped-input', 'cancel this instruction')];
   const session = { id: header.id, header, deriveMessages: () => messages };
