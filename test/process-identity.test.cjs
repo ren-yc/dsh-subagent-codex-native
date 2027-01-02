@@ -71,6 +71,7 @@ test('process identity captures and compares Windows process creation FILETIME e
   });
   assert.deepEqual(windows, { pid: 5151, platform: 'win32', startTime: token });
   assert.equal(windowsCall.command, 'powershell.exe');
+  assert.equal(windowsCall.options.timeout, 15000);
   assert.ok(windowsCall.args.includes('-NoProfile'));
   assert.ok(windowsCall.args.includes('-NonInteractive'));
   assert.match(windowsCall.args.at(-1), /StartTime\.ToFileTimeUtc/);
@@ -109,6 +110,67 @@ test('process identity captures and compares Windows process creation FILETIME e
   assert.equal(await inspectProcessIdentity({ ...windows, startTime: 'malformed' }, options), 'unknown');
 });
 
+test('Windows process identity retries a timed-out probe once and uses only the completed result', async () => {
+  const token = filetime(1798886400000);
+  const identity = { pid: 5151, platform: 'win32', startTime: token };
+  for (const timeoutMs of [undefined, 37]) {
+    for (const output of [token, filetime(1798886400001), 'MISSING', 'ERROR', '']) {
+      for (const inspect of [false, true]) {
+        let calls = 0;
+        const options = {
+          platform: 'win32', timeoutMs, processExists: () => true,
+          execFile: async (_command, _args, probeOptions) => {
+            assert.equal(probeOptions.timeout, timeoutMs ?? 15000);
+            if (++calls === 1) {
+              throw Object.assign(new Error('probe timed out'), {
+                killed: true, signal: 'SIGTERM', code: null, stdout: token, stderr: 'incomplete',
+              });
+            }
+            // The guard's execFile wrapper has no custom promisifier, so its
+            // successful result is a string rather than a stdout/stderr object.
+            return output;
+          },
+        };
+        if (inspect) {
+          const expected = output === token ? 'alive'
+            : output === 'MISSING' || output === filetime(1798886400001) ? 'gone' : 'unknown';
+          assert.equal(await inspectProcessIdentity(identity, options), expected);
+        } else {
+          const expected = /^\d+$/.test(output) ? { ...identity, startTime: output } : null;
+          assert.deepEqual(await captureProcessIdentity(identity.pid, options), expected);
+        }
+        assert.equal(calls, 2, 'only one retry after timeout');
+      }
+    }
+  }
+});
+
+test('Windows process identity fails closed after bounded timeouts or a failed command with partial stdout', async () => {
+  const identity = { pid: 5151, platform: 'win32', startTime: filetime(1798886400000) };
+  for (const [failure, expectedCalls] of [
+    [{ killed: true, signal: 'SIGTERM', code: null }, 2],
+    [{ killed: false, signal: 'SIGTERM', code: null }, 1],
+    [{ code: 'ENOENT' }, 1],
+    [{ code: 'EACCES' }, 1],
+    [{ code: 1 }, 1],
+    [{ killed: true, signal: 'SIGTERM', code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }, 1],
+  ]) {
+    for (const inspect of [false, true]) {
+      let calls = 0;
+      const options = {
+        platform: 'win32', processExists: () => true,
+        execFile: async () => {
+          calls += 1;
+          throw Object.assign(new Error('probe failed'), { stdout: identity.startTime, stderr: 'failure', ...failure });
+        },
+      };
+      if (inspect) assert.equal(await inspectProcessIdentity(identity, options), 'unknown');
+      else assert.equal(await captureProcessIdentity(identity.pid, options), null);
+      assert.equal(calls, expectedCalls, 'permanent failures are not retried and timeouts stop after two attempts');
+    }
+  }
+});
+
 test('process identity captures macOS ps start time in UTC and stays conservative for legacy tokens', async () => {
   let macCall;
   const captureOptions = {
@@ -123,6 +185,7 @@ test('process identity captures macOS ps start time in UTC and stays conservativ
     pid: 6161, platform: 'darwin', startTime: 'Sat Jan 2 08:00:00 2027', startTimeKind: 'ps-lstart-utc',
   });
   assert.equal(macCall.command, 'ps');
+  assert.equal(macCall.options.timeout, 4000);
   assert.ok(macCall.args.includes('lstart='));
   assert.equal(macCall.options.env.LC_ALL, 'C');
   assert.equal(macCall.options.env.TZ, 'UTC');

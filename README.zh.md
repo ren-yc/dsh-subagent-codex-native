@@ -84,6 +84,7 @@ DSH Host 插件，通过本机独立的官方 Codex CLI `app-server --stdio` 提
 - `list_agents`、`send_message`、`interrupt_agent` 以及原生完成通知均按普通本地 DSH 子代理工作；`subagent_codex` 与 relay 子代理进入 DSH 原生 catalog、UI 与控制工具。
 - Codex turn 运行期间，lead 新消息通过 `turn/steer`（携带 `expectedTurnId` 与 `clientUserMessageId`）注入当前 turn。若 turn 恰好在 steer 到达前完成，未投递的消息会立即在同一 Codex thread 上开启新 turn 补发，不会丢失。
 - RPC 超时或应答丢失绝不盲目重发：broker 按 `clientUserMessageId`（持久化在 Codex `paginated` 历史中）对照服务端 turn/item 历史对账。其他消息的相同文本不能证明本次已送达；历史查询失败或不完整时保持 `uncertain`。若接收 `turn/start` 的 app-server 进程仍可能接受该请求，仅凭历史也不能证明未送达。每次 `turn/start` 前的预写意图都会持久化接收进程的 PID 与精确的 OS 启动身份：Linux `/proc` 启动 tick、归一化为 UTC 并带有对应标记的 macOS/BSD `ps lstart`，或 Windows 进程创建 FILETIME。Windows 身份查询在预写持久化与发送之前完成，发送也会被栅栏限定到已捕获身份的进程。交接、重新加载、子作用域回退到祖先 Host 或冷重启后，必须确认精确的旧进程已经消失，才允许按历史重发；缺少身份的旧版意图同样不会仅凭负向历史重发。进程探测失败或结果不确定，包括与未标明时区的旧版 macOS/BSD `ps` 启动标记不一致时，仍保持 `uncertain`。已明确观察到的退出证据即使遇历史暂时不可用也会保留。对账预算耗尽后结束当前 DSH 轮次并明确失败，同时保留未确认提交，供后续继续对账。
+- Windows 进程身份查询每次最多等待 15 秒，仅在超时后重试一次，以容忍 PowerShell 启动缓慢。若仍无法证实精确的进程创建 FILETIME，则在预写持久化与发送之前明确失败。
 - 取消（工具 signal abort、`interrupt_agent`、浏览器 Stop）会立即触发子代理代次栅栏并中断 Codex turn；取消后仍可在同一 Codex thread 上继续下发新任务。
 - relay 提问请求自动收到空响应（`{ answers: {} }`），不代选选项或编造人工答案。仅向当前存活请求、turn 和进程投递；投递失败会明确结束当前 relay 调用。直接工具的提问仍需通过 `codex_respond` 提供经校验的人工答案。
 - 线程绑定与已处理消息 id 同时保存在原子 `stateDir` 快照和子代理 DSH Session 的插件记录中，恢复时交叉核对。若两处 `threadId` 冲突，或绑定的 Codex rollout 缺失/损坏，会明确报错，绝不静默新建 thread 冒充续跑；不完整或不受支持的快照记录同样按损坏明确失败，不回退为空游标或空绑定，未确认提交的身份信息也必须包含有效的 PID、平台与启动字段。每次执行与恢复后都重新校验权限沙箱。

@@ -7,6 +7,7 @@ const { promisify } = require('node:util');
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_TIMEOUT_MS = 4000;
+const WINDOWS_TIMEOUT_MS = 15000;
 const FILETIME_UNIX_EPOCH = 116444736000000000n;
 const FILETIME_MAX = 2650467743999999999n;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -65,7 +66,7 @@ function pidExists(pid) {
 
 async function probeStartTime(pid, options) {
   const platform = options.platform || process.platform;
-  const timeout = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeout = options.timeoutMs ?? (platform === 'win32' ? WINDOWS_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
   if (platform === 'linux') {
     const read = options.readFileSync || fs.readFileSync;
     try {
@@ -81,16 +82,22 @@ async function probeStartTime(pid, options) {
     const powershell = options.powershellPath
       || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const script = `try { $p = Get-Process -Id ${pid} -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') { 'MISSING' } else { 'ERROR' }; exit }; try { [string]$p.StartTime.ToFileTimeUtc() } catch { 'ERROR' }`;
-    try {
-      const out = await run(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
-        encoding: 'utf8', timeout, windowsHide: true,
-      });
-      const value = String(typeof out === 'string' ? out : out?.stdout || '').trim();
-      if (value === 'MISSING') return { status: 'missing' };
-      return validStartToken(platform, value) ? { status: 'ok', token: value } : { status: 'error' };
-    } catch {
-      return { status: 'error' };
+    // Cold PowerShell startup can exceed the POSIX probe budget on busy hosts.
+    // Retry one timeout, but never trust partial stdout from a failed command.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const out = await run(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+          encoding: 'utf8', timeout, windowsHide: true,
+        });
+        const value = String(typeof out === 'string' ? out : out?.stdout || '').trim();
+        if (value === 'MISSING') return { status: 'missing' };
+        return validStartToken(platform, value) ? { status: 'ok', token: value } : { status: 'error' };
+      } catch (error) {
+        const timedOut = error?.killed === true && error?.signal === 'SIGTERM' && error?.code == null;
+        if (!timedOut) return { status: 'error' };
+      }
     }
+    return { status: 'error' };
   }
   try {
     const out = await run('ps', ['-o', 'lstart=', '-p', String(pid)], {
