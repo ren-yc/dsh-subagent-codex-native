@@ -43,6 +43,7 @@ test('Session routing reserves the nearest live scope before checking broker ava
   assert.ok(registry.brokerForSession('child') === undefined, 'a suspended owner can still discover its Session');
   rootHost.broker.resolveSessionContext = () => live;
   assert.ok(registry.brokerForSession('child') === undefined, 'an available ancestor cannot bypass the pending scope');
+  assert.equal(registry.brokerForSessionGuard('child'), child.broker);
   assert.equal(registry.brokerForContext(live.ctx, [rootHost.broker, parent.broker, child.broker]), child.broker);
   child.broker.suspended = false;
   child.slot.active = child.owner;
@@ -51,6 +52,7 @@ test('Session routing reserves the nearest live scope before checking broker ava
     'adapter candidate filtering cannot change scope ownership');
   child.owner.disposed = child.broker.disposed = true;
   assert.equal(registry.brokerForSession('child'), parent.broker, 'final unmount releases the scope before slot removal');
+  assert.equal(registry.brokerForSessionGuard('child'), parent.broker);
   parent.owner.disposed = parent.broker.disposed = true;
   assert.equal(registry.brokerForSession('child'), rootHost.broker);
 });
@@ -61,7 +63,7 @@ if (!installs.length) test('Host scope integration requires an installed DSH', (
 async function hostFixture(t, install) {
   const anchor = createRequire(path.join(install, 'package.json'));
   const load = (name) => import(pathToFileURL(anchor.resolve('@deepseek-ai/' + name)).href);
-  const [{ Context }, { ToolsService }, { NativeToolRegistry }, { LlmRuntime }, scopes, loaderModule, registryPlugin] = await Promise.all([
+  const [{ Context }, { ToolsService }, { NativeToolRegistry }, { LlmRuntime, LlmAdapter }, scopes, loaderModule, registryPlugin] = await Promise.all([
     load('cordis'), load('dsh-tools'), load('dsh-tools/pipeline'), load('dsh-llm'), load('dsh-scope'),
     load('cordis-plugin-loader'), load('dsh-tool-registry-native'),
   ]);
@@ -135,10 +137,166 @@ async function hostFixture(t, install) {
     const file = path.join(f.codexHome, 'rpc.jsonl');
     return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
   };
-  return { ctx, agents, sessions, presets, scopes, mount, child, run, transcript, activations, registryPlugin, commits: () => commits };
+  return { ctx, agents, sessions, presets, scopes, mount, child, run, transcript, activations, registryPlugin, LlmAdapter, commits: () => commits };
 }
 
 for (const install of installs) {
+  for (const history of ['empty', 'previous turn']) {
+    test('ancestor Host fallback retains scoped retirement with ' + history + ' history', async (t) => {
+      const h = await hostFixture(t, install);
+      const f = fixture();
+      const lead = { id: 'retiring-scoped-lead' };
+      const scope = h.scopes.createScope(h.ctx, lead);
+      t.after(() => scope.dispose());
+      const live = h.child(f, 'ancestor-retiring-worker', scope.ctx, lead.id);
+      const root = await h.mount(f, h.ctx, { sessionOnly: true, persistence: live });
+      const scoped = await h.mount(f, scope.ctx, { sessionOnly: true, persistence: live });
+      const service = h.ctx.get(SERVICE_NAME);
+      assert.equal(service.brokerForSession(live.agent.id), scoped.broker);
+      const state = scoped.broker.ensureSession(live.agent.id);
+      const threadId = 'thread-retiring';
+      const previousTurnId = history === 'empty' ? null : 'previous-turn';
+      fs.writeFileSync(path.join(f.codexHome, 'state.json'), JSON.stringify({ nextThread: 2, nextTurn: 2,
+        threads: { [threadId]: { id: threadId, cwd: f.cwd, turns: previousTurnId
+          ? [{ id: previousTurnId, status: 'completed', items: [] }] : [] } } }));
+      const messages = [{ id: 'pending-input', role: 'user', content: [{ type: 'text', text: 'pending ancestor instruction' }] }];
+      live.agent.session.deriveMessages = () => messages;
+      Object.assign(state, { threadId, durableBound: true, loadedFromStore: true, phase: 'uncertain',
+        lastTurnId: previousTurnId, turnsOnThread: previousTurnId ? 1 : 0, processedIds: new Set(['pending-input']),
+        inflightOp: { kind: 'start', clientId: 'pending-client', text: 'pending ancestor instruction',
+          messageIds: ['pending-input'], expectedPrevTurnId: previousTurnId, expectedTurnId: null, startedAt: Date.now() } });
+      await scoped.broker.persistDurable(state);
+      await scoped.broker.store.appendChain;
+      let retire;
+      const retired = new Promise((resolve) => { retire = resolve; });
+      t.after(retire);
+      state.runtime = { client: { retired }, dispose() {} };
+      await scoped.fiber.dispose();
+      assert.equal(scoped.broker.disposed, true, 'the scoped Host is finally unmounted');
+      assert.equal(service.brokerForSession(live.agent.id), root.broker, 'the running root Host takes over through ancestor fallback');
+      assert.equal(scoped.broker.retiredTransportPending(live.agent.id), true);
+      assert.equal(root.broker.pendingRetirements.size, 0, 'fallback does not activate or copy from the retired scoped owner');
+      assert.equal(root.broker.retiredTransportPending(live.agent.id), true);
+      const result = await root.broker.step({ sessionId: live.agent.id, messages, exec: { agent: live.agent } });
+      assert.equal(result.status, 'uncertain');
+      const pending = root.broker.getState(live.agent.id);
+      assert.equal(pending.inflightOp.clientId, 'pending-client');
+      assert.equal(pending.processedIds.has('pending-input'), true);
+      assert.equal(root.broker.pendingInputs(pending, messages).pending.length, 0);
+      assert.equal(h.transcript(f).filter((rpc) => rpc.method === 'turn/start').length, 0);
+      assert.ok(h.transcript(f).some((rpc) => rpc.method === 'thread/turns/list' && rpc.params.itemsView === 'full'));
+      const unrelated = h.child(f, 'unrelated-root-worker');
+      assert.equal(root.broker.retiredTransportPending(unrelated.agent.id), false);
+      assert.equal(root.broker.retiredTransportPending(live.agent.id), true, 'other sessions cannot clear the retirement');
+      retire();
+      await scoped.broker.retirement;
+      assert.equal(root.broker.retiredTransportPending(live.agent.id), false);
+      await root.broker.reconcilePendingState(pending, pending.runtime, f.cwd, null);
+      assert.equal(pending.inflightOp, undefined);
+      assert.equal(pending.processedIds.has('pending-input'), false);
+      assert.equal(root.broker.pendingInputs(pending, messages).pending.length, 1);
+      assert.equal((await h.run(root.broker, live.agent, messages)).status, 'completed');
+      assert.equal(h.transcript(f).filter((rpc) => rpc.method === 'turn/start'
+        && rpc.params.input[0].text === 'pending ancestor instruction').length, 1);
+      await root.fiber.dispose();
+    });
+  }
+
+  for (const handoff of ['confirmed', 'restored', 'reloaded']) {
+    const held = handoff !== 'confirmed';
+    test('Host retirement ' + handoff + ' preserves start delivery evidence across ownership changes', async (t) => {
+      const h = await hostFixture(t, install);
+      const f = fixture();
+      const live = h.child(f, 'retiring-worker');
+      const old = await h.mount(f, h.ctx, { persistence: live });
+      const state = old.broker.ensureSession(live.agent.id);
+      const threadId = 'thread-existing';
+      const messages = [{ id: 'pending-input', role: 'user', content: [{ type: 'text', text: 'pending handoff instruction' }] }];
+      live.agent.session.deriveMessages = () => messages;
+      fs.writeFileSync(path.join(f.codexHome, 'state.json'), JSON.stringify({ nextThread: 2, nextTurn: 2,
+        threads: { [threadId]: { id: threadId, cwd: f.cwd, turns: [{ id: 'previous-turn', status: 'completed', items: [] }] } } }));
+      Object.assign(state, { threadId, durableBound: true, loadedFromStore: true, phase: 'uncertain',
+        lastTurnId: 'previous-turn', turnsOnThread: 1, processedIds: new Set(['pending-input']),
+        inflightOp: { kind: 'start', clientId: 'pending-client', text: 'pending handoff instruction',
+          messageIds: ['pending-input'], expectedPrevTurnId: 'previous-turn', expectedTurnId: null, startedAt: Date.now() } });
+      await old.broker.persistDurable(state);
+      await old.broker.store.appendChain;
+      let retire;
+      const retired = new Promise((resolve) => { retire = resolve; });
+      t.after(retire);
+      state.runtime = { client: { retired }, dispose() {} };
+      if (handoff === 'reloaded') await old.fiber.dispose();
+      let activated = false;
+      const mounting = h.mount(f, h.ctx, { persistence: live }).then((handle) => { activated = true; return handle; });
+      await until(() => old.broker.suspended || (handoff === 'reloaded' && old.broker.disposed), 'old Host retired for handoff');
+      assert.equal(activated, false);
+      assert.equal(old.broker.retiredTransportPending(live.agent.id), true);
+      if (!held) retire();
+      const replacement = await mounting;
+      assert.equal(replacement.broker.retiredTransportPending(live.agent.id), held);
+      let active = replacement;
+      if (held) {
+        const check = async (broker) => {
+          const result = await broker.step({ sessionId: live.agent.id, messages, exec: { agent: live.agent } });
+          assert.equal(result.status, 'uncertain');
+          const pending = broker.getState(live.agent.id);
+          assert.equal(pending.inflightOp.clientId, 'pending-client');
+          assert.equal(pending.processedIds.has('pending-input'), true);
+          assert.equal(h.transcript(f).filter((rpc) => rpc.method === 'turn/start').length, 0);
+        };
+        await check(replacement.broker);
+        if (handoff === 'restored') {
+          await replacement.fiber.dispose();
+          await until(() => h.ctx.get(SERVICE_NAME)?.broker === old.broker, 'old Host restored with pending retirement');
+          active = old;
+          await check(old.broker);
+        }
+        retire();
+      }
+      await active.broker.retirement;
+      const result = await h.run(active.broker, live.agent, messages);
+      assert.equal(result.status, 'completed');
+      assert.equal(result.threadId, threadId);
+      assert.equal(h.transcript(f).filter((rpc) => rpc.method === 'turn/start').length, 1);
+      assert.equal(active.broker.pendingRetirements.size, 0);
+      if (handoff !== 'restored') await replacement.fiber.dispose();
+      await old.fiber.dispose();
+    });
+  }
+
+  test('Host scope resolution retries after a transient loader import failure', async (t) => {
+    const anchor = createRequire(path.join(install, 'package.json'));
+    const load = (name) => import(pathToFileURL(anchor.resolve('@deepseek-ai/' + name)).href);
+    const [{ Context }, scopes] = await Promise.all([load('cordis'), load('dsh-scope')]);
+    const ctx = new Context();
+    t.after(() => ctx.fiber.dispose());
+    let imports = 0;
+    const failure = new Error('synthetic scope import failure');
+    ctx.provide('loader', { async import(name) {
+      assert.equal(name, '@deepseek-ai/dsh-scope');
+      if (++imports === 1) throw failure;
+      return scopes;
+    } });
+    ctx.provide('llm', { registerAdapter: () => () => {} });
+    ctx.provide('agentPresets', { register: () => () => {} });
+    const config = { workspaceRoots: [process.cwd()], relay: normalizeRelayConfig({ enabled: true, registerSubagentTool: false }) };
+    const mount = () => {
+      let handle;
+      const fiber = ctx.plugin({ apply(child) { handle = applyRelayHost(child, config); } });
+      return { fiber, handle: () => handle };
+    };
+    const first = mount();
+    await first.fiber.await();
+    await assert.rejects(first.handle().ready, (error) => error === failure);
+    await first.fiber.dispose();
+    const second = mount();
+    await second.fiber.await();
+    await second.handle().ready;
+    assert.equal(imports, 2);
+    assert.equal(ctx.get(SERVICE_NAME).broker, second.handle().broker);
+    await second.fiber.dispose();
+  });
+
   for (const sessionOnly of [true, false]) {
     test('restored Host rechecks worker authority and persisted cursors with ' + (sessionOnly ? 'Session-only' : 'dual storage'), async (t) => {
       const h = await hostFixture(t, install);
@@ -164,7 +322,7 @@ for (const install of installs) {
       old.broker.nextToolCall(live.agent.id);
       const receipt = state.adapterCallReceipt;
       receipt.finished = true;
-      state.inflightOp = { kind: 'start', clientId: 'old-client', messageIds: ['old-input'], text: 'already processed' };
+      state.inflightOp = { kind: 'start', clientId: 'old-client', messageIds: ['old-input'], text: 'already processed', startedAt: Date.now() };
       await old.broker.persistDurable(state);
       let release;
       const gate = new Promise((resolve) => { release = resolve; });
@@ -352,6 +510,25 @@ for (const install of installs) {
       assert.ok(stepTool);
       const service = h.ctx.get(SERVICE_NAME);
       assert.equal(service.brokerForSession(live.agent.id), old.broker);
+      const calls = { metadata: 0, stream: 0 };
+      class OrdinaryAdapter extends h.LlmAdapter {
+        providerInfo(provider) { return { id: provider, name: 'Ordinary handoff test provider' }; }
+        async resolveModel(provider, model) { calls.metadata += 1; return { provider, id: model, name: model }; }
+        async *stream() { calls.stream += 1; yield { type: 'finish', reason: { kind: 'stop' } }; }
+      }
+      h.ctx.get('llm').registerAdapter(['ordinary-provider'], new OrdinaryAdapter());
+      const ordinaryRoute = { provider: 'ordinary-provider', model: 'ordinary-model' };
+      const runPreStep = (agent, modelSelection) => h.ctx.waterfall(h.scopes.scopeTarget({}, agent), 'agent/pre-step', {
+        agent, modelSelection, messages: [],
+      }, async () => {
+        await h.ctx.get('llm').prepareCall(modelSelection);
+        return { kind: 'enter', messages: [] };
+      });
+      const collect = async (request) => {
+        const chunks = [];
+        for await (const chunk of h.ctx.get('llm').stream(request)) chunks.push(chunk);
+        return chunks;
+      };
       const messages = [{ id: 'before-handoff', role: 'user', content: [{ type: 'text', text: 'before handoff' }] }];
       const first = await h.run(old.broker, live.agent, messages);
       assert.equal(first.status, 'completed');
@@ -379,14 +556,22 @@ for (const install of installs) {
         assert.equal(typeof pending.step, 'function');
         assert.ok(service.brokerForSession(live.agent.id) === undefined);
         await assert.rejects(stepTool.execute({}, { agent: live.agent }), /no Host owns this child Session scope/);
-        const chunks = [];
-        for await (const chunk of h.ctx.get('llm').stream(request)) chunks.push(chunk);
-        assert.equal(chunks.length, 1);
-        assert.equal(chunks[0].type, 'finish');
-        assert.equal(chunks[0].reason.kind, 'error');
-        assert.match(chunks[0].reason.failure.message, /no Host owns this child Session scope/);
+        await assert.rejects(() => collect({ ...request, ...ordinaryRoute }), /do not support model switching.*Restore/);
+        await assert.rejects(() => collect({ ...request, provider: PROVIDER, model: 'other-model' }), /do not support model switching.*Restore/);
+        for (const route of [ordinaryRoute, { provider: PROVIDER, model: MODEL }]) {
+          await assert.rejects(() => collect({ ...request, ...route, purpose: 'compaction' }), /compaction is not supported/);
+        }
+        await assert.rejects(() => runPreStep(live.agent, ordinaryRoute), /do not support model switching.*Restore/);
+        await assert.rejects(() => runPreStep(live.agent, { provider: PROVIDER, model: MODEL }), /no Host owns this child Session scope/);
+        assert.deepEqual(calls, { metadata: 0, stream: 0 });
+        await assert.rejects(() => collect(request), /no Host owns this child Session scope/);
         assert.equal(root.broker.getState(live.agent.id), undefined);
         assert.deepEqual(h.transcript(rootFiles), []);
+        const ordinary = h.child(childFiles, 'handoff-ordinary', presetScope.ctx, scopedLead.id);
+        ordinary.session.header = Object.freeze({ ...ordinary.session.header, origin: 'user' });
+        assert.equal((await collect({ ...request, ...ordinaryRoute, sessionId: ordinary.agent.id, purpose: 'compaction' }))[0].reason.kind, 'stop');
+        assert.equal((await runPreStep(ordinary.agent, ordinaryRoute)).kind, 'enter');
+        assert.deepEqual(calls, { metadata: 2, stream: 1 }, 'non-relay Sessions pass both guards during handoff');
       } finally {
         release();
         replacement = await replacing;
@@ -406,6 +591,8 @@ for (const install of installs) {
       assert.equal(service.brokerForSession(live.agent.id), old.broker);
       await old.fiber.dispose();
       assert.equal(service.brokerForSession(live.agent.id), root.broker);
+      assert.equal((await collect(request))[0].blockType, 'tool-call', 'final scoped unmount restores the ancestor route');
+      assert.equal((await runPreStep(live.agent, { provider: PROVIDER, model: MODEL })).kind, 'enter');
       assert.equal(h.commits(), 0);
     });
   }

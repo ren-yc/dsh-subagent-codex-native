@@ -120,7 +120,8 @@ test('Stop cancellation tombstones survive restart in both durable state copies'
     processedIds: new Set(['delivered', 'cancelled-steer']),
     cancelledInputIds: new Set(['cancelled-steer']),
     interruptPending: true,
-    inflightOp: { kind: 'steer', messageIds: ['cancelled-steer'], clientId: 'cancelled-client' },
+    inflightOp: { kind: 'steer', messageIds: ['cancelled-steer'], clientId: 'cancelled-client',
+      text: 'cancelled instruction', expectedTurnId: 'running-turn', startedAt: Date.now() },
   });
   await h.store.persist(current, { required: true, flush: true });
   const snap = JSON.parse(fs.readFileSync(path.join(stateDir, current.sessionId + '.json'), 'utf8'));
@@ -281,6 +282,120 @@ test('a durable snapshot allows required persistence to survive a Session append
   assert.equal(await h.store.persist(current, { required: true, flush: true }), true);
   assert.equal(h.store.getSnapshot(current.sessionId).threadId, current.threadId);
   assert.equal(fs.existsSync(path.join(f.root, 'relay-state', current.sessionId + '.json')), true);
+});
+
+test('incomplete, malformed and unsupported snapshots block recovery instead of defaulting the cursor', async () => {
+  const f = fixture();
+  const validDir = path.join(f.root, 'valid-state');
+  await newStore({ stateDir: validDir }).persist(state(), { required: true });
+  const valid = JSON.parse(fs.readFileSync(path.join(validDir, 'store-child.json'), 'utf8'));
+  const cases = [];
+  for (const field of ['threadId', 'durableBound', 'processedIds', 'processedCount', 'cancelledInputIds',
+    'phase', 'revision', 'turnSeq', 'turnsOnThread', 'interruptPending', 'policyStopPending', 'updatedAt']) {
+    cases.push([`missing-${field}`, (snapshot) => { delete snapshot[field]; }]);
+  }
+  for (const [field, value] of [
+    ['sessionId', ''], ['threadId', 7], ['threadId', ''], ['durableBound', 'true'], ['durableBound', false],
+    ['processedIds', {}], ['processedIds', [7]], ['processedCount', '1'], ['processedCount', -1],
+    ['cancelledInputIds', null], ['cancelledInputIds', ['']], ['revision', 0.5], ['turnSeq', -1],
+    ['turnsOnThread', '0'], ['phase', 'unknown'], ['interruptPending', 0], ['policyStopPending', null],
+    ['schemaVersion', 1], ['schemaVersion', 3], ['relayAbiVersion', 2], ['inflightOp', []],
+  ]) {
+    cases.push([`invalid-${field}-${cases.length}`, (snapshot) => { snapshot[field] = value; }]);
+  }
+  cases.push(['unbound-turn-state', (snapshot) => {
+    delete snapshot.threadId;
+    snapshot.durableBound = false;
+    snapshot.turnsOnThread = 1;
+  }]);
+  for (const [label, mutate] of cases) {
+    const stateDir = path.join(f.root, label);
+    fs.mkdirSync(stateDir);
+    const snapshot = { ...valid };
+    mutate(snapshot);
+    fs.writeFileSync(path.join(stateDir, 'store-child.json'), JSON.stringify(snapshot));
+    const store = newStore({ stateDir });
+    assert.equal(store.corruptFiles.has('store-child.json'), true, label);
+    assert.equal(store.snapshots.size, 0, label);
+    await assert.rejects(() => store.loadForSession('store-child', makeSession([event(valid)])),
+      /is corrupt.*refusing to create or replace a Codex thread/, label);
+  }
+
+  const stateDir = path.join(f.root, 'unbound-state');
+  fs.mkdirSync(stateDir);
+  const unbound = { ...valid, durableBound: false, phase: 'idle', processedIds: [], processedCount: 0 };
+  delete unbound.threadId;
+  fs.writeFileSync(path.join(stateDir, 'store-child.json'), JSON.stringify(unbound));
+  const store = newStore({ stateDir });
+  assert.equal(store.corruptFiles.size, 0, 'an explicitly unbound snapshot may omit threadId');
+  assert.equal((await store.loadForSession('store-child')).threadId, null);
+  assert.equal((await newStore().loadForSession('absent-child')).restored, false);
+});
+
+test('incomplete submission intents are corrupt and cannot lose processed input during recovery', async () => {
+  const f = fixture();
+  const validDir = path.join(f.root, 'valid-intent');
+  const op = { kind: 'start', clientId: 'pending-client', text: 'pending instruction',
+    messageIds: ['pending-input'], expectedPrevTurnId: null, expectedTurnId: null, startedAt: 0 };
+  await newStore({ stateDir: validDir }).persist(state({ inflightOp: op }), { required: true });
+  const valid = JSON.parse(fs.readFileSync(path.join(validDir, 'store-child.json'), 'utf8'));
+  let sequence = 0;
+  const recover = async (intent, corrupt, label) => {
+    const stateDir = path.join(f.root, 'intent-' + sequence++);
+    fs.mkdirSync(stateDir);
+    fs.writeFileSync(path.join(stateDir, 'store-child.json'), JSON.stringify({ ...valid, inflightOp: intent }));
+    const store = newStore({ stateDir });
+    assert.equal(store.corruptFiles.has('store-child.json'), corrupt, label);
+    if (corrupt) {
+      await assert.rejects(() => store.loadForSession('store-child', makeSession([event(valid)])), /is corrupt.*refusing to create or replace a Codex thread/, label);
+    } else {
+      assert.deepEqual((await store.loadForSession('store-child')).inflightOp, intent, label);
+    }
+  };
+  for (const kind of ['start', 'steer']) {
+    const intent = { ...op, kind, ...(kind === 'steer' ? { expectedTurnId: 'active-turn' } : {}) };
+    await recover(intent, false, kind);
+    await recover({ ...intent, text: '', startedAt: 1.5 }, false, kind + ' empty text and finite timestamp');
+    for (const field of ['kind', 'clientId', 'text', 'messageIds', 'startedAt', ...(kind === 'steer' ? ['expectedTurnId'] : [])]) {
+      const missing = { ...intent };
+      delete missing[field];
+      await recover(missing, true, kind + ' missing ' + field);
+    }
+    for (const [field, values] of [
+      ['kind', [null, '', 'other', 1, {}]], ['clientId', [null, '', 1, [], {}]],
+      ['text', [null, 1, [], {}]], ['messageIds', [null, '', {}, [], [''], [1], [null]]],
+      ['startedAt', [null, '0', -1, NaN, Infinity, -Infinity, [], {}]],
+      ['expectedPrevTurnId', ['', 1, [], {}]], ['expectedTurnId', ['', 1, [], {}, ...(kind === 'steer' ? [null] : [])]],
+    ]) {
+      for (const value of values) await recover({ ...intent, [field]: value }, true, kind + ' invalid ' + field);
+    }
+  }
+  for (const expected of [null, undefined, 'previous-turn']) {
+    const intent = { ...op, expectedPrevTurnId: expected, expectedTurnId: expected };
+    await recover(JSON.parse(JSON.stringify(intent)), false, 'optional start turn references');
+  }
+});
+
+test('failed atomic writes remove their partial temp file and preserve the previous target', () => {
+  const f = fixture();
+  const stateDir = path.join(f.root, 'atomic-state');
+  const store = newStore({ stateDir });
+  const file = path.join(stateDir, 'store-child.json');
+  store.writeAtomic(file, 'previous target');
+  const writeFile = fs.writeFileSync;
+  const failure = Object.assign(new Error('synthetic partial write failure'), { code: 'ENOSPC' });
+  fs.writeFileSync = (fd, text, ...options) => {
+    assert.equal(typeof fd, 'number');
+    writeFile(fd, text.slice(0, 3), ...options);
+    throw failure;
+  };
+  try {
+    assert.throws(() => store.writeAtomic(file, 'replacement target'), (error) => error === failure);
+  } finally { fs.writeFileSync = writeFile; }
+  assert.deepEqual(fs.readdirSync(stateDir), ['store-child.json']);
+  assert.equal(store.trustedDirectory.read(file), 'previous target');
+  store.writeAtomic(file, 'successful retry');
+  assert.equal(store.trustedDirectory.read(file), 'successful retry');
 });
 
 test('a flushed Session record allows required persistence to survive a snapshot failure', async () => {
@@ -708,7 +823,7 @@ test('distinct file identities above the safe integer range cannot authorize cac
   const stateDir = path.join(f.root, 'state');
   fs.mkdirSync(stateDir);
   const file = path.join(stateDir, 'store-child.json');
-  fs.writeFileSync(file, JSON.stringify({ sessionId: 'store-child', threadId: 'thread-original', revision: 1 }));
+  await newStore({ stateDir }).persist(state(), { required: true });
   const firstId = 9007199254740992n, secondId = firstId + 1n;
   assert.equal(Number(firstId), Number(secondId), 'fixture reproduces rounded filesystem ids');
   let replaced = false;

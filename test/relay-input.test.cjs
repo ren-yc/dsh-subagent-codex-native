@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
-const { cleanTaskText, contentText, selectAgentInputs } = require('../relay/input.cjs');
+const { cleanTaskText, contentText, selectAgentInputs, parseRelayToolResult } = require('../relay/input.cjs');
+const { renderRelayResult } = require('../relay/tools.cjs');
 
 const guidance = 'Your final answer is delivered automatically if your '
   + 'parent is still online. Include the result and relevant evidence in that answer; the parent does not '
@@ -17,6 +18,43 @@ const tab = String.fromCharCode(9);
 const textBlock = (text) => ({ type: 'text', text });
 const relaySource = { kind: 'agent-message', form: 'relay', senderSessionId: 'lead-session' };
 const message = (content, source = relaySource, id = 'task') => ({ id, role: 'user', source, content });
+
+test('relay tool results recover the serialized wrapper after truncated answer code fences', () => {
+  for (const language of ['', 'json', 'js']) {
+    const text = 'Answer:\n```' + language + '\n' + 'long code line\n'.repeat(20) + '```\nAnswer complete.';
+    const result = { status: 'completed', text, threadId: 'answer-thread', turnId: 'answer-turn' };
+    const content = renderRelayResult(result);
+    assert.ok(text.indexOf('```', text.indexOf('```') + 3) > 160);
+    assert.ok(content[0].text.startsWith('Codex worker completed: ' + text.slice(0, 160) + '...'));
+    assert.deepEqual(parseRelayToolResult({ content }), result, 'truncated ' + (language || 'untagged') + ' fence');
+  }
+});
+
+test('relay tool results round-trip ordinary rendered statuses and answer fences', () => {
+  const results = [
+    { status: 'completed', text: 'Done.' },
+    { status: 'completed', text: 'x'.repeat(200) },
+    ...['', 'json', 'js'].map((language) => ({ status: 'completed', text: '```' + language + '\n{}\n```' })),
+    { status: 'completed', text: 'Earlier wrapper:\n\n```json\n{"status":"failed"}\n```' },
+    { status: 'running', elapsedMs: 5000, progress: 'Working' },
+    { status: 'failed', text: 'Worker failed.' },
+    { status: 'aborted', text: 'Worker stopped.' },
+  ];
+  for (const result of results) {
+    assert.deepEqual(parseRelayToolResult({ content: renderRelayResult(result) }), result);
+  }
+});
+
+test('relay tool result parsing preserves raw JSON and plain fenced fallbacks', () => {
+  const result = { status: 'completed', text: 'Done.' };
+  const json = JSON.stringify(result);
+  for (const text of [json, JSON.stringify(result, null, 2), 'Summary\n' + json,
+    '```\n' + json + '\n```', 'Summary\n```json\n' + json + '\n```']) {
+    assert.deepEqual(parseRelayToolResult({ content: [textBlock(text)] }), result);
+  }
+  assert.equal(parseRelayToolResult({ content: [textBlock('unstructured')] }).status, 'unknown');
+  assert.equal(parseRelayToolResult({ content: [textBlock('unstructured')], isError: true }).status, 'error');
+});
 
 test('relay task text preserves whitespace, indentation, tabs and line endings', () => {
   const bodies = [

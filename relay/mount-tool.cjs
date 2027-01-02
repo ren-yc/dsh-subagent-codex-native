@@ -197,7 +197,9 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
     handle.disposed = true;
     cancelMount?.();
     cleanupPromise = (async () => {
-      await handle.predecessor;
+      // Predecessor failures must not skip this handle's own-fiber teardown.
+      const predecessorFailures = [];
+      try { await handle.predecessor; } catch (err) { predecessorFailures.push(err); }
       // Close the injection before waiting for imports or restoring rows, so
       // late service arrivals cannot install another delegation tool.
       const failures = [];
@@ -213,7 +215,8 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
         try { await handle.disableTask; } catch {}
       }
       // A failed own-fiber teardown cannot safely re-enable competing tools.
-      if (failures.length) throw new AggregateError(failures, 'delegation tool cleanup failed');
+      if (failures.length) throw new AggregateError([...predecessorFailures, ...failures], 'delegation tool cleanup failed');
+      mountOwners.delete(handle);
       for (const { entry, context, originalOptions, disabledOptions, snapshot } of handle.restoreEntries.splice(0)) {
         const store = entry.parent?.tree?.store;
         if (entry.context === context
@@ -226,8 +229,10 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
           }
         }
       }
-      if (failures.length) throw new AggregateError(failures, 'conflicting row restoration failed');
-      mountOwners.delete(handle);
+      if (predecessorFailures.length || failures.length) {
+        throw new AggregateError([...predecessorFailures, ...failures],
+          predecessorFailures.length ? 'delegation tool predecessor cleanup failed' : 'conflicting row restoration failed');
+      }
     })();
     return cleanupPromise;
   };

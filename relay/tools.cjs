@@ -39,12 +39,14 @@ function apply(ctx) {
 
   ctx.on('agent/pre-step', async ({ agent, modelSelection }, next) => {
     const sessionId = agent?.id === undefined ? undefined : String(agent.id);
-    const broker = sessionId === undefined ? undefined : brokerFor(sessionId);
+    const active = sessionId === undefined ? undefined : brokerFor(sessionId);
+    const broker = active || (sessionId === undefined ? undefined : service.brokerForSessionGuard?.(sessionId));
     if (!broker) return next();
     const header = sessionId === undefined ? undefined : broker.sessionHeader(sessionId);
     if (!isDelegatedChildHeader(header, broker.presetId)
       || (header.id !== undefined && String(header.id) !== sessionId)) return next();
     assertRelayRoute(modelSelection, broker.config.relay);
+    if (!active) throw new Error('codex-native-relay: no Host owns this child Session scope');
     return next();
   }, { prepend: true });
 

@@ -109,6 +109,15 @@ function parseRelayToolResult(message) {
   if (trimmed.startsWith('{')) {
     try { return JSON.parse(trimmed); } catch {}
   }
+  // The preview may contain an unclosed fence; the renderer appends its own wrapper.
+  const wrapperMarker = '\n\n```json\n';
+  const wrapperStart = trimmed.lastIndexOf(wrapperMarker);
+  if (wrapperStart >= 0 && trimmed.endsWith('\n```')) {
+    const payload = trimmed.slice(wrapperStart + wrapperMarker.length, -4);
+    if (!/[\r\n]/.test(payload)) {
+      try { return JSON.parse(payload); } catch {}
+    }
+  }
   const fenceRe = /```(?:json)?\s*\n([\s\S]*?)\n```/g;
   let match;
   let lastBlock = null;

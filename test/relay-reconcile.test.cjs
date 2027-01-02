@@ -182,6 +182,37 @@ test('the authoritative latest pre-submit terminal turn proves no follow-up turn
   assert.equal(running.outcome, 'uncertain');
 });
 
+test('a live start transport keeps empty and previous terminal histories uncertain', async () => {
+  const histories = [[], ...['completed', 'interrupted', 'failed'].map((status) => [turn('previous-turn', [], status)])];
+  for (const full of histories) {
+    const op = operation('start', { expectedPrevTurnId: full.length ? 'previous-turn' : null });
+    const pending = await reconcileInflightOp(runtime({ full }), 'thread', op, { mayStillReceive: true });
+    assert.equal(pending.outcome, 'uncertain');
+    assert.match(pending.reason, /may still accept.*turn\/start/);
+    const retired = await reconcileInflightOp(runtime({ full }), 'thread', op, { mayStillReceive: false });
+    assert.equal(retired.outcome, 'not_submitted');
+  }
+});
+
+test('an observed client id confirms a start even while its transport may still receive', async () => {
+  for (const source of ['full', 'summary', 'local']) {
+    const matching = turn('accepted-turn', [message('current-client')]);
+    const r = runtime({
+      full: source === 'full' ? [matching] : new Error('full history unavailable'),
+      summary: source === 'summary' ? [matching] : new Error('summary history unavailable'),
+      local: source === 'local' ? [{ turnId: matching.id, item: matching.items[0] }] : [],
+    });
+    const result = await reconcileInflightOp(r, 'thread', operation('start'), { mayStillReceive: true });
+    assert.equal(result.outcome, 'confirmed', source);
+    assert.equal(result.turnId, matching.id);
+  }
+});
+
+test('the start transport guard leaves terminal steer evidence unchanged', async () => {
+  const result = await reconcileInflightOp(runtime({ full: [turn()] }), 'thread', operation('steer'), { mayStillReceive: true });
+  assert.equal(result.outcome, 'not_submitted');
+});
+
 test('an exact client id in local or summary history still provides positive delivery evidence', async () => {
   for (const source of ['local', 'summary']) {
     const r = runtime({

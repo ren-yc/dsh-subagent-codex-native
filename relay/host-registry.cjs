@@ -58,10 +58,19 @@ class RelayHostRegistry {
   }
 
   brokerForSession(id, candidates = this.activeBrokers()) {
+    return this.findSessionBroker(id, candidates.filter((broker) => !broker.disposed && !broker.suspended));
+  }
+
+  // Guards may inspect pending owners without making them execution targets.
+  brokerForSessionGuard(id) {
+    return this.findSessionBroker(id, [...this.owners].filter((owner) => !owner.disposed && !owner.broker.disposed)
+      .map((owner) => owner.broker));
+  }
+
+  findSessionBroker(id, candidates) {
     // Session discovery must include suspended owners: an available ancestor
     // may not see the live Session belonging to a scope that is handing off.
     const brokers = [...this.owners].filter((owner) => !owner.disposed).map((owner) => owner.broker);
-    candidates = candidates.filter((broker) => !broker.disposed && !broker.suspended);
     const seen = new Set();
     let sessionId = String(id);
     while (!seen.has(sessionId)) {
@@ -87,6 +96,7 @@ class RelayHostRegistry {
           const service = new Proxy(target, { get(value, key, receiver) {
             if (Reflect.has(value, key) || typeof key === 'symbol') return Reflect.get(value, key, receiver);
             if (key === 'brokerForSession') return (id) => registry.brokerForSession(id);
+            if (key === 'brokerForSessionGuard') return (id) => registry.brokerForSessionGuard(id);
             // Keep the public broker fields readable while registration fibers
             // hand off. Pending owners stay suspended until their activation.
             const brokers = [...registry.owners].filter((owner) => !owner.disposed).map((owner) => owner.broker);

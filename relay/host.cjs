@@ -16,6 +16,16 @@ const { mountRelaySubagentTool } = require('./mount-tool.cjs');
 const { RelayHostRegistry, scopeApi } = require('./host-registry.cjs');
 const hostOwners = new WeakMap();
 
+async function waitForRetirement(broker) {
+  if (!broker?.pendingRetirements.size) return;
+  let timer;
+  try {
+    await Promise.race([broker.retirement, new Promise((resolve) => { timer = setTimeout(resolve, 1000); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Registration fibers can move while a still-live predecessor keeps its broker.
 // Serialize removal and installation so neither Cordis nor DSH sees duplicates.
 function updateHost(slot) {
@@ -34,6 +44,7 @@ function updateHost(slot) {
       old.fiber = undefined;
       old.installed = undefined;
     }
+    await waitForRetirement(slot.previous);
     next = slot.owners.findLast((owner) => !owner.disposed);
     if (!next) return;
     next.broker.activate(slot.previous);
@@ -149,7 +160,30 @@ function applyRelayHost(ctx, config, options = {}) {
   const owner = { ctx, config, broker, disposed: false };
   let slot;
   let registry;
-  if (!owners.has(key)) owners.set(key, scopeApi(ctx).then((scopes) => new RelayHostRegistry(ctx, label, scopes)));
+  if (!owners.has(key)) {
+    const pending = scopeApi(ctx).then((scopes) => new RelayHostRegistry(ctx, label, scopes)).catch((error) => {
+      if (owners.get(key) === pending) owners.delete(key);
+      throw error;
+    });
+    owners.set(key, pending);
+  }
+  // Keep route protection alive while registration fibers are being replaced.
+  ctx.on('llm/stream', (request, next) => {
+    const sessionId = request?.sessionId === undefined ? undefined : String(request.sessionId);
+    if (sessionId === undefined || !registry) return next();
+    const active = registry.brokerForSession(sessionId);
+    if (active && active !== broker) return next();
+    const ownerBroker = active || registry.brokerForSessionGuard(sessionId);
+    const header = ownerBroker?.sessionHeader(sessionId);
+    if (!isDelegatedChildHeader(header, ownerBroker?.presetId)
+      || (header.id !== undefined && String(header.id) !== sessionId)) return next();
+    if (request.purpose === 'compaction') {
+      throw new Error('codex-native-relay: DSH compaction is not supported for relay child sessions. Continue the existing Codex thread without running /compact; Codex manages its own conversation history.');
+    }
+    assertRelayRoute(request, ownerBroker.config.relay);
+    if (!active) throw new Error('codex-native-relay: no Host owns this child Session scope');
+    return next();
+  }, { prepend: true });
   ctx.effect(() => async () => {
     owner.disposed = true;
     broker.dispose();
@@ -157,7 +191,14 @@ function applyRelayHost(ctx, config, options = {}) {
     registry.owners.delete(owner);
     slot.owners = slot.owners.filter((entry) => entry !== owner);
     await updateHost(slot);
-    if (!slot.owners.length) registry.slots.delete(owner.scope);
+    const releaseSlot = () => {
+      if (!slot.owners.length && !slot.previous?.pendingRetirements.size && registry.slots.get(owner.scope) === slot) {
+        registry.slots.delete(owner.scope);
+      }
+    };
+    releaseSlot();
+    // A later load in this scope must inherit an unconfirmed final unload too.
+    if (!slot.owners.length && slot.previous?.pendingRetirements.size) void slot.previous.retirement.then(releaseSlot);
     await registry.releaseService();
   }, 'codex-native-relay.owner');
   const ready = (async () => {
@@ -189,19 +230,6 @@ function registerRelayHost(ctx, config, broker, registry) {
   const logger = ctx.logger;
   broker.noteSubagentTool({});
   broker.notePreset({ registered: false });
-  ctx.on('llm/stream', (request, next) => {
-    const sessionId = request?.sessionId === undefined ? undefined : String(request.sessionId);
-    if (sessionId === undefined || registry.brokerForSession(sessionId) !== broker) return next();
-    const header = sessionId === undefined ? undefined : broker.sessionHeader(sessionId);
-    if (!isDelegatedChildHeader(header, relay.preset)
-      || (header.id !== undefined && String(header.id) !== sessionId)) return next();
-    if (request.purpose === 'compaction') {
-      throw new Error('codex-native-relay: DSH compaction is not supported for relay child sessions. Continue the existing Codex thread without running /compact; Codex manages its own conversation history.');
-    }
-    assertRelayRoute(request, relay);
-    return next();
-  }, { prepend: true });
-
   const adapter = new RelayLlmAdapter({
     broker,
     provider: relay.provider,

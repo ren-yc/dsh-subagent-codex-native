@@ -106,6 +106,70 @@ function snapshotFromState(state) {
   };
 }
 
+function validateSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)
+    || typeof snapshot.sessionId !== 'string' || !snapshot.sessionId) {
+    throw new Error('snapshot must be an object with a non-empty string sessionId');
+  }
+  if (snapshot.schemaVersion !== 2 || snapshot.relayAbiVersion !== 1) {
+    throw new Error('unsupported snapshot schemaVersion or relayAbiVersion');
+  }
+  const hasThread = typeof snapshot.threadId === 'string' && snapshot.threadId.length > 0;
+  if (typeof snapshot.durableBound !== 'boolean' || snapshot.durableBound !== hasThread
+    || (!hasThread && snapshot.threadId != null)) {
+    throw new Error('snapshot threadId and durableBound must describe the same binding');
+  }
+  for (const field of ['processedIds', 'cancelledInputIds']) {
+    if (!Array.isArray(snapshot[field]) || snapshot[field].some((id) => typeof id !== 'string' || !id)) {
+      throw new Error(`snapshot ${field} must be an array of non-empty strings`);
+    }
+  }
+  for (const field of ['revision', 'turnSeq', 'turnsOnThread', 'processedCount']) {
+    if (!Number.isSafeInteger(snapshot[field]) || snapshot[field] < 0) {
+      throw new Error(`snapshot ${field} must be a non-negative safe integer`);
+    }
+  }
+  if (!hasThread && (snapshot.turnsOnThread > 0 || snapshot.activeTurnId != null
+    || snapshot.lastTurnId != null || snapshot.finalTurnId != null || snapshot.inflightOp != null)) {
+    throw new Error('snapshot turn state requires a thread binding');
+  }
+  for (const field of ['interruptPending', 'policyStopPending']) {
+    if (typeof snapshot[field] !== 'boolean') throw new Error(`snapshot ${field} must be a boolean`);
+  }
+  if (!['idle', 'running', 'uncertain', 'completed', 'aborted', 'failed'].includes(snapshot.phase)) {
+    throw new Error('snapshot phase is missing or invalid');
+  }
+  if (typeof snapshot.updatedAt !== 'string' || !Number.isFinite(Date.parse(snapshot.updatedAt))) {
+    throw new Error('snapshot updatedAt must be a timestamp');
+  }
+  for (const field of ['parentSession', 'activeTurnId', 'lastTurnId', 'finalText', 'finalTurnId', 'createdAt']) {
+    if (snapshot[field] != null && typeof snapshot[field] !== 'string') throw new Error(`snapshot ${field} must be a string`);
+  }
+  if (snapshot.inflightOp != null && (typeof snapshot.inflightOp !== 'object' || Array.isArray(snapshot.inflightOp)
+    || !['start', 'steer'].includes(snapshot.inflightOp.kind))) {
+    throw new Error('snapshot inflightOp must be a start or steer operation');
+  }
+  if (snapshot.inflightOp != null) {
+    const op = snapshot.inflightOp;
+    if (typeof op.clientId !== 'string' || !op.clientId || typeof op.text !== 'string'
+      || !Array.isArray(op.messageIds) || !op.messageIds.length
+      || op.messageIds.some((id) => typeof id !== 'string' || !id)
+      || !Number.isFinite(op.startedAt) || op.startedAt < 0) {
+      throw new Error('snapshot inflightOp requires clientId, text, messageIds and a non-negative finite startedAt');
+    }
+    for (const field of ['expectedPrevTurnId', 'expectedTurnId']) {
+      if ((op.kind === 'steer' && field === 'expectedTurnId') || op[field] != null) {
+        if (typeof op[field] !== 'string' || !op[field]) {
+          throw new Error(`snapshot inflightOp ${field} must be a non-empty string`);
+        }
+      }
+    }
+  }
+  if (snapshot.result != null && (typeof snapshot.result !== 'object' || Array.isArray(snapshot.result))) {
+    throw new Error('snapshot result must be an object');
+  }
+}
+
 function cancellationIds(record, sessionId) {
   if (!record || record.version !== 1 || typeof record.sessionId !== 'string' || !record.sessionId
     || record.sessionId !== String(sessionId)
@@ -191,9 +255,7 @@ class RelayStateStore {
       try {
         const raw = this.trustedDirectory.read(full);
         const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.sessionId !== 'string') {
-          throw new Error('snapshot must be an object with a string sessionId');
-        }
+        validateSnapshot(parsed);
         if (file !== safeFileName(parsed.sessionId)) {
           throw new Error(`snapshot filename does not match sessionId ${parsed.sessionId}`);
         }

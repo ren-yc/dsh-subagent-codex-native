@@ -171,6 +171,7 @@ class TrustedStateDirectory {
     this.assertFile(file, true);
     const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
     const fd = fs.openSync(temp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+    let renamed = false;
     try {
       const opened = fs.fstatSync(fd, { bigint: true });
       if (!opened.isFile() || opened.nlink !== 1n) fail(`invalid new state file: ${temp}`);
@@ -179,10 +180,17 @@ class TrustedStateDirectory {
       if (!sameFile(opened, this.assertFile(temp))) fail(`new state file was replaced: ${temp}`);
       this.assertFile(file, true);
       fs.renameSync(temp, file);
+      renamed = true;
       this.assertTrusted();
       if (!sameFile(opened, this.assertFile(file, false, true))) fail(`state file was replaced after rename: ${file}`);
       this.files.set(path.resolve(file), opened);
-    } finally { fs.closeSync(fd); }
+    } finally {
+      try { fs.closeSync(fd); } finally {
+        if (!renamed) {
+          try { fs.unlinkSync(temp); } catch {}
+        }
+      }
+    }
   }
 }
 

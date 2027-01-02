@@ -505,6 +505,8 @@ class AppServerClient {
     this.starting = null;
     this.ready = false;
     this.disposed = false;
+    this.pendingRetirements = new Set();
+    this.retiredProcesses = new WeakMap();
     this.nextId = 1;
     this.pending = new Map(); // id -> {resolve, reject, timer, proc}
     this.responseWrites = new Set(); // process invalidation callbacks for question response writes
@@ -519,6 +521,7 @@ class AppServerClient {
     if (this.disposed) return Promise.reject(new Error('plugin is disposed'));
     if (this.starting) return this.starting;
     if (this.ready && this.proc && this.proc.exitCode === null && !this.proc.killed) return Promise.resolve();
+    if (this.proc) this.retireProcess(this.proc);
     this.starting = this._start().finally(() => { this.starting = null; });
     return this.starting;
   }
@@ -541,6 +544,7 @@ class AppServerClient {
 
     const failAll = (reason) => {
       if (this.proc !== proc || this.generation !== myGen) return;
+      this.retireProcess(proc);
       this.ready = false;
       this.proc = null;
       for (const cancel of this.responseWrites) cancel();
@@ -556,7 +560,7 @@ class AppServerClient {
 
     proc.stdin.on('error', (err) => {
       if (this.proc === proc && this.generation === myGen) {
-        try { killProcessTree(proc); } catch {}
+        try { this.retireProcess(proc); } catch {}
       }
       failAll(err);
     });
@@ -565,7 +569,7 @@ class AppServerClient {
     proc.stdout.on('data', (chunk) => {
       if (this.proc !== proc || this.generation !== myGen) return;
       buf += chunk;
-      if (buf.length > 64 * 1024 * 1024) { killProcessTree(proc); return; }
+      if (buf.length > 64 * 1024 * 1024) { this.retireProcess(proc); return; }
       let idx;
       while ((idx = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, idx);
@@ -595,7 +599,7 @@ class AppServerClient {
       this.log(`app-server ready (gen=${myGen}, codex=${this.codexVersion})`);
     } catch (err) {
       if (this.proc === proc) { this.proc = null; this.ready = false; }
-      killProcessTree(proc);
+      this.retireProcess(proc);
       throw err;
     }
   }
@@ -759,7 +763,25 @@ class AppServerClient {
 
   onEvent(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
 
+  get retired() { return Promise.all([...this.pendingRetirements]); }
+
+  retireProcess(proc) {
+    if (!proc || this.retiredProcesses.has(proc)) return;
+    if (proc.exitCode != null || proc.signalCode != null) return;
+    const exited = new Promise((resolve) => {
+      // A kill request is not exit confirmation, including on Windows. Without
+      // an exit event, keep uncertainty; the Host bounds its own handoff wait.
+      if (typeof proc.once === 'function') proc.once('exit', resolve);
+    });
+    this.retiredProcesses.set(proc, exited);
+    this.pendingRetirements.add(exited);
+    exited.then(() => this.pendingRetirements.delete(exited));
+    killProcessTree(proc);
+    try { proc.kill('SIGKILL'); } catch {}
+  }
+
   dispose() {
+    if (this.disposed) return;
     this.disposed = true;
     for (const cancel of this.responseWrites) cancel();
     const proc = this.proc;
@@ -768,9 +790,8 @@ class AppServerClient {
     for (const [, p] of this.pending) p.reject(new Error('plugin disposed'));
     this.pending.clear();
     if (proc) {
-      killProcessTree(proc);
+      this.retireProcess(proc);
       try { proc.stdin.end(); } catch {}
-      setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 1500).unref();
     }
   }
 }
@@ -1679,11 +1700,13 @@ class Controller {
       if (isNonEmptyString(clientUserMessageId)) params.clientUserMessageId = clientUserMessageId;
 
       let r;
+      let sendGeneration;
       try {
         r = await this.client.call('turn/start', params, timeoutMs, signal, (method, payload) => {
           this.lifetimeCtrl.signal.throwIfAborted();
           sendGuard?.(method, payload);
           s.originalTaskGoal = prompt;
+          sendGeneration = this.client.generation;
         });
       } catch (err) {
         this.lifetimeCtrl.signal.throwIfAborted();
@@ -1703,7 +1726,10 @@ class Controller {
             }
           } catch {}
         }
-        try { err.turnRpcSent = !err.rpcNotSent; } catch {}
+        try {
+          err.turnRpcSent = !err.rpcNotSent;
+          err.turnRpcGeneration = sendGeneration;
+        } catch {}
         throw err;
       }
       this.lifetimeCtrl.signal.throwIfAborted();

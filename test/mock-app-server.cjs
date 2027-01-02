@@ -132,6 +132,7 @@ async function handle(msg) {
     }
     case 'turn/start': {
       if (control.failStart) { send({ id: msg.id, error: { code: -32000, message: 'synthetic turn/start failure' } }); break; }
+      if (control.acceptStartDelay) await new Promise(resolve => setTimeout(resolve, control.acceptStartDelay));
       const thread = state.threads[p.threadId];
       if (thread.turns.at(-1)?.status === 'inProgress') {
         // A previous process cannot own a live turn in this fixture.

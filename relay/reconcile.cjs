@@ -46,8 +46,9 @@ function findByClientId(turns, clientId) {
 
 /**
  * Preserve the evidence source when querying recent turns. Only a successful
- * itemsView=full response can prove an input absent; summary and local histories
- * can confirm an exact observed clientId but cannot justify a compensating send.
+ * itemsView=full response supplies negative history evidence; a start also needs
+ * late acceptance ruled out. Summary and local histories can confirm an exact
+ * observed clientId but cannot justify a compensating send.
  */
 async function queryRecentTurns(runtime, threadId, limit = 20) {
   const { controller, client } = runtime;
@@ -113,10 +114,10 @@ function mergeItems(base, extra) {
  *  - { outcome: 'not_submitted', reason }  (safe to submit with the same clientId)
  *  - { outcome: 'uncertain', reason }      (cannot tell; caller must not resend)
  *
- * Before looking, we always try to resume/load the thread so a brand-new
- * app-server process serves authoritative history and live turn state.
+ * Before looking, we try to resume/load the thread. An already-loaded thread
+ * may skip that RPC; history cannot rule out a start its live process may accept.
  */
-async function reconcileInflightOp(runtime, threadId, op, { cwd, signal } = {}) {
+async function reconcileInflightOp(runtime, threadId, op, { cwd, signal, mayStillReceive = false } = {}) {
   const { controller } = runtime;
   const explicitExpectedTurnId = op.expectedTurnId;
   try {
@@ -157,6 +158,9 @@ async function reconcileInflightOp(runtime, threadId, op, { cwd, signal } = {}) 
     return { outcome: 'uncertain', reason: 'steer outcome still unknown after bounded polling' };
   }
 
+  if (mayStillReceive) {
+    return { outcome: 'uncertain', reason: 'the app-server process may still accept the pending turn/start; history alone cannot rule out delivery' };
+  }
   if (!evidence.authoritative || !op.clientId) {
     return { outcome: 'uncertain', reason: 'no authoritative full history is available to rule out turn/start delivery' };
   }

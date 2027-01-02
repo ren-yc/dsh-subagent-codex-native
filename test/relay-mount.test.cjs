@@ -85,7 +85,9 @@ function mountHarness({ entries = [], failMount = false, config = relay } = {}) 
   };
   ctx.plugin = (...args) => scoped.plugin(...args);
   const pending = sandbox.module.exports.mountRelaySubagentTool(ctx, config);
-  return { pending, timers, counts, cleanups, ctx, deliverServices: async () => { injectCallback(scoped); await flush(); } };
+  return { pending, timers, counts, cleanups, ctx,
+    remount: () => sandbox.module.exports.mountRelaySubagentTool(ctx, config),
+    deliverServices: async () => { injectCallback(scoped); await flush(); } };
 }
 
 test('delegation mount timeout disposes injection and cannot register on late services', async () => {
@@ -121,6 +123,111 @@ test('disposing a mounted delegation tool releases both fibers once', async () =
   assert.equal(h.timers[0].cleared, true);
   await h.deliverServices();
   assert.equal(h.counts.mounted, 1);
+});
+
+test('a row restoration failure does not poison later mounts in the same scope', async () => {
+  const entry = row('restore-once');
+  const entries = [entry];
+  const h = mountHarness({ entries });
+  await h.deliverServices();
+  assert.equal((await h.pending).mounted, true);
+  const failure = new Error('synthetic row refresh failure');
+  entry.refresh = async () => {
+    if (++entry.counts.refreshed === 1) throw failure;
+  };
+  await assert.rejects(h.cleanups[0](), (error) => {
+    assert.match(error.message, /row restoration failed/);
+    assert.equal(error.errors[0], failure);
+    return true;
+  });
+  assert.equal(h.counts.outerDisposed, 1);
+  assert.equal(h.counts.innerDisposed, 1);
+  await entry.refresh();
+  const current = row('current-conflict');
+  entries.splice(0, 1, current);
+  const remounted = h.remount();
+  await h.deliverServices();
+  const result = await remounted;
+  assert.equal(result.mounted, true, result.error);
+  assert.deepEqual([...result.disabledRows], ['current-conflict']);
+  assert.equal(current.counts.disposed, 1, 'the new mount inspects current Loader rows');
+  await h.cleanups[1]();
+  assert.equal(current.counts.refreshed, 1);
+});
+
+test('a replacement releases its ownership when predecessor row restoration fails', async () => {
+  const entry = row('replacement-restore-once');
+  const originalOptions = entry.options;
+  const entries = [entry];
+  const h = mountHarness({ entries });
+  await h.deliverServices();
+  assert.equal((await h.pending).mounted, true);
+  const failure = new Error('synthetic predecessor row refresh failure');
+  entry.refresh = async () => {
+    assert.equal(h.counts.innerDisposed, 1, 'the predecessor tool releases before row restoration');
+    if (++entry.counts.refreshed === 1) throw failure;
+  };
+  const replacement = h.remount();
+  await h.deliverServices();
+  const failed = await replacement;
+  assert.equal(failed.mounted, false);
+  assert.equal(failed.reused, false);
+  assert.match(failed.error, /row restoration failed/);
+  assert.equal(entry.options, originalOptions);
+  assert.equal(entry.counts.refreshed, 1);
+  assert.equal(h.counts.outerDisposed, 2, 'the failed replacement releases its injection');
+  assert.equal(h.counts.innerDisposed, 1);
+  assert.equal(h.counts.mounted, 1, 'a failed predecessor cannot install a replacement tool');
+  const rejectedCleanup = h.cleanups[1]();
+  assert.equal(h.cleanups[1](), rejectedCleanup, 'failed cleanup remains idempotent');
+  await assert.rejects(rejectedCleanup, (error) => {
+    assert.equal(error.errors[0].errors[0], failure, 'cleanup preserves the predecessor restoration error');
+    return true;
+  });
+  await entry.refresh();
+  const current = row('current-replacement-conflict');
+  const currentOptions = current.options;
+  entries.splice(0, 1, current);
+  const remounted = h.remount();
+  await h.deliverServices();
+  const result = await remounted;
+  assert.equal(result.mounted, true, result.error);
+  assert.deepEqual([...result.disabledRows], ['current-replacement-conflict']);
+  assert.equal(current.counts.disposed, 1, 'the recovered mount inspects current Loader rows');
+  assert.equal(h.counts.mounted, 2);
+  assert.equal(h.counts.innerDisposed, 1, 'only the recovered tool remains mounted');
+  await h.cleanups[2]();
+  await h.cleanups[2]();
+  assert.equal(current.options, currentOptions);
+  assert.equal(current.counts.refreshed, 1);
+  assert.equal(h.counts.outerDisposed, 3);
+  assert.equal(h.counts.innerDisposed, 2);
+});
+
+test('replacements release their injections but cannot bypass an unreleased predecessor tool', async () => {
+  const entry = row('blocked-predecessor');
+  const h = mountHarness({ entries: [entry] });
+  const plugin = h.ctx.plugin;
+  const failure = new Error('synthetic predecessor tool disposal failure');
+  h.ctx.plugin = (...args) => {
+    const fiber = plugin(...args);
+    fiber.dispose = async () => { throw failure; };
+    return fiber;
+  };
+  await h.deliverServices();
+  assert.equal((await h.pending).mounted, true);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const replacement = h.remount();
+    await h.deliverServices();
+    const result = await replacement;
+    assert.equal(result.mounted, false);
+    assert.match(result.error, /delegation tool cleanup failed/);
+    assert.equal(h.counts.outerDisposed, attempt + 2, 'each failed replacement releases its own injection');
+    assert.equal(h.counts.innerDisposed, 0);
+    assert.equal(h.counts.mounted, 1, 'the unreleased predecessor continues to block mounting');
+    assert.equal(entry.disabled, true);
+    assert.equal(entry.counts.refreshed, 0, 'rows remain disabled while the predecessor tool is live');
+  }
 });
 
 test('disposal during conflicting row teardown restores its exact options before finishing', async () => {

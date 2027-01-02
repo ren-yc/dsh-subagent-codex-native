@@ -32,6 +32,49 @@ function cleanFinalText(report) {
   return lines.join('\n');
 }
 
+function transportMayStillReceive(runtime, transport) {
+  const client = runtime?.client;
+  const proc = transport?.proc || (client === transport?.client && client?.generation === transport?.generation ? client?.proc : null);
+  return Boolean(proc && proc.exitCode === null && proc.signalCode == null);
+}
+
+class RetirementTracker {
+  constructor() {
+    this.bySession = new Map();
+  }
+
+  add(sessionId, retirement) {
+    let entries = this.bySession.get(sessionId);
+    if (!entries) this.bySession.set(sessionId, entries = new Set());
+    if (entries.has(retirement)) return;
+    entries.add(retirement);
+    const promise = retirement.promise && typeof retirement.promise.then === 'function'
+      ? retirement.promise : new Promise(() => {});
+    const remove = () => {
+      entries.delete(retirement);
+      if (!entries.size && this.bySession.get(sessionId) === entries) this.bySession.delete(sessionId);
+    };
+    promise.then(remove, remove);
+  }
+
+  pending(sessionId) {
+    const entries = this.bySession.get(sessionId);
+    if (!entries) return false;
+    for (const retirement of entries) if (retirement.pending) return true;
+    return false;
+  }
+}
+
+const rootRetirementTrackers = new WeakMap();
+
+function sharedRetirementTracker(ctx) {
+  const root = ctx?.[Symbol.for('cordis.root')] || ctx;
+  if (!root || (typeof root !== 'object' && typeof root !== 'function')) return new RetirementTracker();
+  let tracker = rootRetirementTrackers.get(root);
+  if (!tracker) rootRetirementTrackers.set(root, tracker = new RetirementTracker());
+  return tracker;
+}
+
 /**
  * Host broker owning every relay child's Codex app-server runtime and thread
  * binding. All mutations of a child's logical state (step and abort) run inside
@@ -47,6 +90,9 @@ class RelayBroker {
     this.deps = deps;
     this.logger = logger;
     this.ctx = ctx;
+    // A scoped Host can unmount and leave a child to an ancestor Host in the
+    // same DSH root; retirement evidence must survive that ownership change.
+    this.retirementTracker = sharedRetirementTracker(ctx);
     this.shareAux = shareAux;
     this.stateDir = config.relay?.stateDir;
     this.waitSliceMs = config.relay?.waitSliceMs ?? 8000;
@@ -59,6 +105,7 @@ class RelayBroker {
     this.disposed = false;
     this.suspended = false;
     this.lifecycleEpoch = 0;
+    this.pendingRetirements = new Set();
     this.offEvents = [];
     this.workerEnv = Object.freeze({ ...(this.baseConfig.workerEnv || process.env) });
     this.policy = new RelayPolicy(this);
@@ -145,8 +192,7 @@ class RelayBroker {
     // Never tear down an app-server that still has an active turn unless the turn
     // is already settled or uncertain and we have explicitly abandoned control.
     if (state.phase === 'running' || state.inflightOp) return;
-    try { state.runtime.dispose(); } catch {}
-    state.runtime = null;
+    this.retireRuntime(state);
     // If app-server was disposed after settle, the next turn will start a fresh
     // client and thread/resume from durable bindings.
   }
@@ -224,6 +270,7 @@ class RelayBroker {
       interruptPending: false,
       processedCount: 0,
       inflightOp: undefined,
+      inflightTransport: undefined, // Live process evidence; never persisted.
       abortRequested: false,
       generation: 0,
       loadedFromStore: false,
@@ -264,6 +311,7 @@ class RelayBroker {
     }
     if (state.reloadAfterHandoff) {
       state.inflightOp = loaded.inflightOp;
+      state.inflightTransport = undefined;
       state.lastTurnId = loaded.lastTurnId || null;
       state.activeTurnId = null;
       state.turnsOnThread = loaded.turnsOnThread || 0;
@@ -279,7 +327,10 @@ class RelayBroker {
     state.interruptPending = Boolean(loaded.interruptPending || state.abortRequested);
     state.policyStopPending = Boolean(loaded.policyStopPending);
     state.processedCount = loaded.processedCount || 0;
-    if (!state.inflightOp && loaded.inflightOp) state.inflightOp = loaded.inflightOp;
+    if (!state.inflightOp && loaded.inflightOp) {
+      state.inflightOp = loaded.inflightOp;
+      state.inflightTransport = undefined;
+    }
     state.finalText = loaded.finalText ?? null;
     state.finalTurnId = loaded.finalTurnId ?? null;
     state.lastResult = loaded.lastResult ?? null;
@@ -434,6 +485,50 @@ class RelayBroker {
     for (const id of ids) if (id) state.processedIds.delete(id);
   }
 
+  clearInflightOp(state) {
+    state.inflightOp = undefined;
+    state.inflightTransport = undefined;
+  }
+
+  trackRetirement(retirement) {
+    if (!retirement.pending) return;
+    this.retirementTracker.add(retirement.sessionId, retirement);
+    if (this.pendingRetirements.has(retirement)) return;
+    this.pendingRetirements.add(retirement);
+    retirement.promise.then(() => this.pendingRetirements.delete(retirement));
+  }
+
+  get retirement() {
+    return Promise.all([...this.pendingRetirements].map((retirement) => retirement.promise));
+  }
+
+  retiredTransportPending(sessionId) {
+    return this.retirementTracker.pending(sessionId)
+      || [...this.pendingRetirements].some((retirement) => retirement.pending && retirement.sessionId === sessionId);
+  }
+
+  retireRuntime(state) {
+    const runtime = state.runtime;
+    if (!runtime) return;
+    const client = runtime.client;
+    const proc = client?.proc;
+    try { runtime.dispose(); } catch {}
+    const retired = client?.retired;
+    if (retired?.then || (proc && proc.exitCode === null && proc.signalCode == null)) {
+      const retirement = { sessionId: state.sessionId, pending: true };
+      retirement.promise = new Promise((resolve) => {
+        // Missing or rejected confirmation must never authorize a resend.
+        if (retired?.then) Promise.resolve(retired).then(() => {
+          retirement.pending = false;
+          resolve();
+        }, () => {});
+      });
+      this.trackRetirement(retirement);
+    }
+    state.runtime = null;
+    state.inflightTransport = undefined;
+  }
+
   assertGeneration(state, generation, signal) {
     this.assertLive();
     if (generation < state.handoffGeneration) throw this.suspensionError();
@@ -478,6 +573,7 @@ class RelayBroker {
       state.loadedFromStore = false;
       state.reloadAfterHandoff = true;
       state.startAdmission = undefined;
+      state.inflightTransport = undefined;
       try { state.turnAbortCtrl?.abort(this.suspensionError()); } catch {}
       // Stop admission belongs to the retiring lifecycle. Keep historical
       // cancellation ids; hydration reloads the latest durable stop intent.
@@ -487,13 +583,13 @@ class RelayBroker {
       state.cancellationWrite = undefined;
       state.pendingInterruptPromise = undefined;
       state.turnAbortCtrl = null;
-      try { state.runtime?.dispose(); } catch {}
-      state.runtime = null;
+      this.retireRuntime(state);
       this.wakeAll(state);
     }
   }
 
   activate(previous) {
+    for (const retirement of previous?.pendingRetirements || []) this.trackRetirement(retirement);
     this.suspended = false;
     this.assertLive();
     try {
@@ -874,7 +970,7 @@ class RelayBroker {
     if (!state.threadId) {
       // A brand-new thread creation or first turn failed before a threadId was
       // persisted; if an op was recorded with threadId=null, re-check stateDir.
-      state.inflightOp = undefined;
+      this.clearInflightOp(state);
       return;
     }
     await this.resumeBoundThread(state, runtime, cwd, signal).catch(() => {});
@@ -882,13 +978,16 @@ class RelayBroker {
 
     if (state.inflightOp) {
       const op = state.inflightOp;
-      const res = await reconcileInflightOp(runtime, state.threadId, op, { cwd, signal });
+      const liveTransport = transportMayStillReceive(runtime, state.inflightTransport);
+      const mayStillReceive = op.kind === 'start' && (liveTransport || this.retiredTransportPending(state.sessionId));
+      if (!liveTransport) state.inflightTransport = undefined;
+      const res = await reconcileInflightOp(runtime, state.threadId, op, { cwd, signal, mayStillReceive });
       this.assertGeneration(state, generation, signal);
       if (res.outcome === 'confirmed') {
         // Adopt confirmed operation.
         this.markIdsProcessed(state, op.messageIds || []);
         this.advanceProcessedCount(state, selectAgentInputs(this.lastMessagesFor(state)));
-        state.inflightOp = undefined;
+        this.clearInflightOp(state);
         state.lastTurnId = res.turnId;
         state.turnSeq = (state.turnSeq || 0) + (op.kind === 'start' ? 1 : 0);
         if (op.kind === 'start') state.turnsOnThread = (state.turnsOnThread || 0) + 1;
@@ -911,7 +1010,7 @@ class RelayBroker {
         const cancelledIds = state.cancelledInputIds;
         const toUnmark = (op.messageIds || []).filter((mid) => !(cancelledIds && cancelledIds.has(mid)));
         this.unmarkIds(state, toUnmark);
-        state.inflightOp = undefined;
+        this.clearInflightOp(state);
         if (op.kind === 'start') state.phase = 'idle';
         this.store.persist(state, { lightweight: false }).catch(() => {});
         return;
@@ -977,7 +1076,10 @@ class RelayBroker {
         }
       }
       state.turnPolicy = snapshot;
-      if (method === 'turn/start') state.startAdmission = state.inflightOp;
+      if (method === 'turn/start') {
+        state.startAdmission = state.inflightOp;
+        state.inflightTransport = { client: runtime.client, generation: runtime.client.generation, proc: runtime.client.proc };
+      }
       state.finalText = null;
       state.finalTurnId = null;
       state.authority = undefined;
@@ -990,6 +1092,7 @@ class RelayBroker {
     const clientId = batchIdOf(ids, 'start');
 
     // Persist submission intent BEFORE RPC (write-ahead).
+    state.inflightTransport = undefined;
     state.inflightOp = {
       kind: 'start',
       clientId,
@@ -1010,7 +1113,7 @@ class RelayBroker {
       durableGuard = this.store.captureDurableGuard(state);
     } catch (err) {
       this.assertLifecycle(epoch);
-      state.inflightOp = undefined;
+      this.clearInflightOp(state);
       this.unmarkIds(state, ids.filter((id) => !state.cancelledInputIds.has(id)));
       state.phase = 'idle';
       throw err;
@@ -1022,7 +1125,7 @@ class RelayBroker {
       // The intent was recorded but no RPC was sent. Consume cancelled inputs
       // without leaving a fictitious uncertain submission to reconcile.
       this.rememberCancelledInputs(state);
-      state.inflightOp = undefined;
+      this.clearInflightOp(state);
       throw err;
     }
 
@@ -1037,12 +1140,17 @@ class RelayBroker {
         sendGuard,
       }, { agent: exec?.agent });
     } catch (err) {
+      this.assertLifecycle(epoch);
+      // Retain transport evidence even if cancellation fences this generation.
+      const transport = state.inflightTransport || { client: runtime.client, generation: err?.turnRpcGeneration };
+      state.inflightTransport = err?.turnRpcSent === true && transportMayStillReceive(runtime, transport)
+        ? transport : undefined;
       this.assertGeneration(state, generation, turnSignal);
       state.startAdmission = undefined;
       const cls = classifyRpcFailure(err, turnSignal, 'start');
       if (cls === 'confirmed-start') {
         turnId = err.turnId;
-        state.inflightOp = undefined;
+        this.clearInflightOp(state);
         state.turnsOnThread = (state.turnsOnThread || 0) + 1;
         state.turnSeq += 1;
         state.activeTurnId = turnId;
@@ -1054,17 +1162,20 @@ class RelayBroker {
       if (cls === 'rejected') {
         // Proven not accepted by server.
         this.unmarkIds(state, ids);
-        state.inflightOp = undefined;
+        this.clearInflightOp(state);
         state.phase = 'idle';
         this.store.persist(state).catch(() => {});
         throw err;
       }
       // Ambiguous failure: reconcile immediately before deciding anything.
-      const rec = await reconcileInflightOp(runtime, state.threadId, state.inflightOp, { cwd, signal: null });
+      const rec = await reconcileInflightOp(runtime, state.threadId, state.inflightOp, {
+        cwd, signal: null, mayStillReceive: transportMayStillReceive(runtime, state.inflightTransport)
+          || this.retiredTransportPending(state.sessionId),
+      });
       this.assertGeneration(state, generation, turnSignal);
       if (rec.outcome === 'confirmed') {
         turnId = rec.turnId;
-        state.inflightOp = undefined;
+        this.clearInflightOp(state);
         state.turnsOnThread = (state.turnsOnThread || 0) + 1;
         state.turnSeq += 1;
         state.activeTurnId = turnId;
@@ -1075,7 +1186,7 @@ class RelayBroker {
       }
       if (rec.outcome === 'not_submitted') {
         this.unmarkIds(state, ids);
-        state.inflightOp = undefined;
+        this.clearInflightOp(state);
         state.phase = 'idle';
         this.store.persist(state).catch(() => {});
         // If caller cancelled, surface abort below rather than retrying a new turn.
@@ -1092,7 +1203,7 @@ class RelayBroker {
     state.startAdmission = undefined;
 
     // turn/start returned normally; clear write-ahead intent.
-    state.inflightOp = undefined;
+    this.clearInflightOp(state);
     // Old cancellation tombstones stay consumed when new work starts.
     this.markIdsProcessed(state, state.cancelledInputIds);
     state.cancelledInputIds.clear();
@@ -1132,6 +1243,7 @@ class RelayBroker {
     const ids = pending.map((p, i) => p.id || `anon-steer-${i}-${state.processedCount}`);
     const clientId = batchIdOf(ids, 'steer');
 
+    state.inflightTransport = undefined;
     state.inflightOp = {
       kind: 'steer',
       clientId,
@@ -1151,7 +1263,7 @@ class RelayBroker {
       durableGuard = this.store.captureDurableGuard(state);
     } catch (err) {
       this.assertLifecycle(epoch);
-      state.inflightOp = undefined;
+      this.clearInflightOp(state);
       this.unmarkIds(state, ids.filter((id) => !state.cancelledInputIds.has(id)));
       throw err;
     }
@@ -1160,7 +1272,7 @@ class RelayBroker {
     } catch (err) {
       this.assertLifecycle(epoch);
       this.rememberCancelledInputs(state);
-      state.inflightOp = undefined;
+      this.clearInflightOp(state);
       throw err;
     }
 
@@ -1178,7 +1290,7 @@ class RelayBroker {
     this.assertGeneration(state, generation, turnSignal);
 
     if (!steerErr) {
-      state.inflightOp = undefined;
+      this.clearInflightOp(state);
       this.store.persist(state).catch(() => {});
       return { delivered: true };
     }
@@ -1187,7 +1299,7 @@ class RelayBroker {
     const conflict = isConflictOrNoActiveError(steerErr);
 
     if (cls === 'rejected') {
-      state.inflightOp = undefined;
+      this.clearInflightOp(state);
       // Proven non-delivery (either turn ended/mismatched, or other JSON-RPC error).
       // Unmark and if turn finished fall through to start a fresh turn for these messages.
       this.unmarkIds(state, ids);
@@ -1212,13 +1324,13 @@ class RelayBroker {
     });
     this.assertGeneration(state, generation, turnSignal);
     if (rec.outcome === 'confirmed') {
-      state.inflightOp = undefined;
+      this.clearInflightOp(state);
       this.store.persist(state).catch(() => {});
       return { delivered: true };
     }
     if (rec.outcome === 'not_submitted') {
       this.unmarkIds(state, ids);
-      state.inflightOp = undefined;
+      this.clearInflightOp(state);
       this.store.persist(state).catch(() => {});
       if (signal?.aborted || state.abortRequested) return { cancelled: true };
       return { retryIdle: true };
@@ -1428,9 +1540,11 @@ class RelayBroker {
               const creationPolicy = this.policy.read(state);
               runtime.controller.config.sandbox = creationPolicy.mode;
               runtime.controller.config.workspaceRoots = [creationPolicy.cwd];
-              state.threadId = await runtime.controller.startThread({ cwd: creationPolicy.cwd,
+              const threadId = await runtime.controller.startThread({ cwd: creationPolicy.cwd,
                 sendGuard: this.policy.threadSendGuard(state, creationPolicy, genAtEntry, signal),
               }, { agent: exec?.agent });
+              this.assertLifecycle(epoch);
+              state.threadId = threadId;
               state.turnsOnThread = 0;
               this.ensureDurableBound(state);
               this.assertGeneration(state, genAtEntry, signal);
@@ -1856,8 +1970,7 @@ class RelayBroker {
       this.assertLive();
     }
     if (state.runtime) {
-      try { state.runtime.dispose(); } catch {}
-      state.runtime = null;
+      this.retireRuntime(state);
     }
   }
 
@@ -1870,6 +1983,7 @@ class RelayBroker {
     for (const state of this.sessions.values()) {
       state.abortRequested = true;
       state.authority = undefined;
+      state.inflightTransport = undefined;
       state.generation = (state.generation || 0) + 1;
       try { state.turnAbortCtrl?.abort(new Error('broker disposed')); } catch {}
       this.wakeAll(state);
@@ -1879,8 +1993,7 @@ class RelayBroker {
         if (tid && turnId && (state.phase === 'running' || state.inflightOp)) {
           try { state.runtime.controller.fireInterruptImmediate(tid, turnId); } catch {}
         }
-        try { state.runtime.dispose(); } catch {}
-        state.runtime = null;
+        this.retireRuntime(state);
       }
     }
     this.locks.clear();

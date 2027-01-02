@@ -489,6 +489,7 @@ test('broker persists thread bindings and restores them across broker restarts',
   const b1 = new RelayBroker({ config: { relay: { enabled: true, stateDir: dir } }, ...base, ctx: childContext(header) });
   const state = b1.ensureSession('child-1');
   state.threadId = 'persisted-thread-42';
+  state.durableBound = true;
   state.turnsOnThread = 3;
   state.processedIds.add('u1');
   state.finalText = 'saved answer';
@@ -750,7 +751,15 @@ test('in-memory disabling of conflicting loader tool row never writes YAML and r
   // resolve @deepseek-ai/dsh-tool-subagent from the DSH installation tree.
   const scopedDir = path.join(profileDir, 'node_modules', '@deepseek-ai');
   fs.mkdirSync(scopedDir, { recursive: true });
-  fs.symlinkSync(path.dirname(anchor.resolve('@deepseek-ai/dsh-tool-subagent') + '/../..'), path.join(scopedDir, 'dsh-tool-subagent'), 'junction');
+  let subagentDir = path.dirname(anchor.resolve('@deepseek-ai/dsh-tool-subagent'));
+  while (true) {
+    const manifest = path.join(subagentDir, 'package.json');
+    if (fs.existsSync(manifest) && JSON.parse(fs.readFileSync(manifest, 'utf8')).name === '@deepseek-ai/dsh-tool-subagent') break;
+    const parent = path.dirname(subagentDir);
+    assert.notEqual(parent, subagentDir, 'Cannot locate the dsh-tool-subagent package directory');
+    subagentDir = parent;
+  }
+  fs.symlinkSync(subagentDir, path.join(scopedDir, 'dsh-tool-subagent'), 'junction');
   const rootYaml = path.join(profileDir, 'cordis.yml');
   const patchYaml = path.join(profileDir, 'cordis.patch.yml');
   fs.writeFileSync(rootYaml, '[]\n', 'utf8');

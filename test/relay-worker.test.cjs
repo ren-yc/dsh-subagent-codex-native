@@ -6,7 +6,7 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
 const { AppServerClient, Controller, fixture, relayHeader, relayConfig, relayBroker,
-  userMsg, writeControl, readTranscript, withCodexHome } = require('./helpers.cjs');
+  userMsg, writeControl, readTranscript, withCodexHome, until } = require('./helpers.cjs');
 const { RelayBroker } = require('../relay/broker.cjs');
 const { TOOL_NAME } = require('../relay/constants.cjs');
 const { sessionPersistenceFixture } = require('./session-persistence.cjs');
@@ -633,6 +633,351 @@ test('lost turn/start response is reconciled by clientUserMessageId instead of s
   assert.equal(transcript.filter((m) => m.method === 'turn/start').length, 1, 'turn/start never resent blindly');
 });
 
+test('start failure metadata captures the process generation at the actual send callback', async (t) => {
+  for (const blocked of [false, true]) {
+    await t.test(blocked ? 'beforeSend rejects' : 'process starts before send', async (st) => {
+      const f = fixture();
+      const id = 'relay-start-send-generation';
+      const broker = setupBroker(f, relayHeader(id, f.cwd), path.join(f.root, 'state'));
+      st.after(() => broker.dispose());
+      const { client, controller } = broker.ensureRuntime(id);
+      controller.ensureLoaded = async () => {};
+      client.generation = 1;
+      client.ensureStarted = async () => { client.generation = 2; };
+      let writes = 0;
+      client.rawRequest = async () => { writes += 1; throw new Error('synthetic turn/start timeout'); };
+      await assert.rejects(controller.startTurnForThread('bound-thread', {
+        prompt: 'GENERATION_AT_SEND', cwd: f.cwd,
+        sendGuard() { if (blocked) throw new Error('synthetic send guard rejection'); },
+      }), (error) => {
+        assert.equal(error.turnRpcSent, !blocked);
+        assert.equal(error.turnRpcGeneration, blocked ? undefined : 2);
+        assert.equal(error.rpcNotSent, blocked ? true : undefined);
+        return true;
+      });
+      assert.equal(writes, blocked ? 0 : 1);
+    });
+  }
+});
+
+test('history read before delayed start acceptance stays uncertain until the same request completes', async (t) => {
+  for (const followUp of [false, true]) {
+    await t.test(followUp ? 'previous terminal turn' : 'empty new thread', async (st) => {
+      const f = fixture();
+      const id = 'relay-delayed-start-acceptance';
+      const stateDir = path.join(f.root, 'state');
+      const broker = setupBroker(f, relayHeader(id, f.cwd), stateDir, { rpcTimeoutMs: 120 });
+      st.after(() => broker.dispose());
+      const messages = [];
+      if (followUp) {
+        messages.push(userMsg('previous-input', 'PREVIOUS_COMPLETED_INSTRUCTION'));
+        assert.equal((await driveUntilSettled(broker, id, messages)).status, 'completed');
+      }
+      const previousCount = followUp ? 1 : 0;
+      writeControl(f, { acceptStartDelay: 1500 });
+      messages.push(userMsg('delayed-input', 'DELAYED_START_INSTRUCTION'));
+      const first = await broker.step({ sessionId: id, messages, exec: execOf(id) });
+      assert.equal(first.status, 'uncertain');
+      const state = broker.getState(id);
+      const threadId = state.threadId;
+      const clientId = state.inflightOp.clientId;
+      assert.equal(state.processedIds.has('delayed-input'), true);
+      assert.equal(state.inflightTransport.client, state.runtime.client);
+      assert.equal(state.inflightTransport.generation, state.runtime.client.generation);
+      const serverState = () => {
+        try { return JSON.parse(fs.readFileSync(path.join(f.codexHome, 'state.json'), 'utf8')); } catch { return null; }
+      };
+      await until(() => serverState()?.threads?.[threadId]?.turns.length === previousCount, 'history was read before acceptance');
+      const transcript = readTranscript(f);
+      const startIndex = transcript.findLastIndex((entry) => entry.method === 'turn/start');
+      assert.ok(transcript.slice(startIndex + 1).some((entry) => entry.method === 'thread/turns/list' && entry.params.itemsView === 'full'));
+      assert.equal((await broker.step({ sessionId: id, messages, exec: execOf(id) })).status, 'uncertain');
+      const since = state.uncertainSince;
+      assert.ok(since > 0);
+      assert.equal((await broker.step({ sessionId: id, messages, exec: execOf(id) })).status, 'uncertain');
+      assert.equal(state.uncertainSince, since, 'repeated history reads retain the budget');
+      assert.equal(state.inflightOp.clientId, clientId);
+      assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, previousCount + 1);
+      await until(() => serverState()?.threads?.[threadId]?.turns.some((turn) => turn.status === 'completed'
+        && turn.items.some((item) => item.clientId === clientId)), 'delayed request accepted and completed');
+      writeControl(f, {});
+      const completed = await driveUntilSettled(broker, id, messages);
+      assert.equal(completed.status, 'completed');
+      assert.equal(completed.threadId, threadId);
+      assert.equal(state.inflightOp, undefined);
+      assert.equal(state.inflightTransport, undefined);
+      assert.equal(state.turnsOnThread, previousCount + 1);
+      await until(() => serverState()?.threads?.[threadId]?.turns.length === previousCount + 1, 'one accepted turn persisted');
+      assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start'
+        && entry.params.input[0].text === 'DELAYED_START_INSTRUCTION').length, 1);
+      assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(path.join(stateDir, id + '.json'), 'utf8')), 'inflightTransport'), false);
+      messages.push(userMsg('fresh-input', 'FRESH_AFTER_DELAYED_ACCEPTANCE'));
+      const fresh = await driveUntilSettled(broker, id, messages);
+      assert.equal(fresh.status, 'completed');
+      assert.equal(fresh.threadId, threadId);
+      await until(() => serverState()?.threads?.[threadId]?.turns.length === previousCount + 2, 'follow-up turn persisted');
+      assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, previousCount + 2);
+    });
+  }
+});
+
+test('an unresolved live start exhausts its reconciliation budget without resending', async (t) => {
+  const f = fixture();
+  const id = 'relay-live-start-budget';
+  const stateDir = path.join(f.root, 'state');
+  const broker = setupBroker(f, relayHeader(id, f.cwd), stateDir, { rpcTimeoutMs: 120, uncertainBudgetMs: 1000 });
+  t.after(() => broker.dispose());
+  writeControl(f, { acceptStartDelay: 10000 });
+  const messages = [userMsg('unresolved-start', 'UNRESOLVED_START_INSTRUCTION')];
+  assert.equal((await broker.step({ sessionId: id, messages, exec: execOf(id) })).status, 'uncertain');
+  const state = broker.getState(id);
+  const clientId = state.inflightOp.clientId;
+  state.uncertainSince = Date.now() - 2000;
+  const since = state.uncertainSince;
+  messages.push(userMsg('fresh-pending-input', 'FRESH_INPUT_MUST_WAIT'));
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const failed = await broker.step({ sessionId: id, messages, exec: execOf(id) });
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.text, /reconciliation budget.*No duplicate request was sent/);
+    assert.equal(state.uncertainSince, since);
+    assert.equal(state.inflightOp.clientId, clientId);
+    assert.ok(state.inflightTransport);
+    assert.equal(state.processedIds.has('fresh-pending-input'), false);
+  }
+  const snapshot = JSON.parse(fs.readFileSync(path.join(stateDir, id + '.json'), 'utf8'));
+  assert.equal(snapshot.inflightOp.clientId, clientId);
+  assert.equal(Object.hasOwn(snapshot, 'inflightTransport'), false);
+  assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 1);
+});
+
+test('retirement evidence is shared only within its root context and session until every exit resolves', async (t) => {
+  const f = fixture();
+  const make = (ctx) => {
+    const broker = new RelayBroker({ config: { workspaceRoots: [f.cwd], workerEnv: f.workerEnv, relay: {} }, ctx });
+    t.after(() => broker.dispose());
+    return broker;
+  };
+  const root = {};
+  const context = (owner = root) => ({ [Symbol.for('cordis.root')]: owner });
+  const scoped = make(context());
+  const ancestor = make(context());
+  const foreign = make(context({}));
+  const standalone = make();
+  const otherStandalone = make();
+  const first = deferred();
+  const second = deferred();
+  t.after(first.resolve);
+  t.after(second.resolve);
+  for (const gate of [first, second]) {
+    const retirement = { sessionId: 'retiring-worker', pending: true };
+    retirement.promise = gate.promise.then(() => { retirement.pending = false; });
+    scoped.trackRetirement(retirement);
+    scoped.trackRetirement(retirement);
+  }
+  assert.equal(scoped.pendingRetirements.size, 2, 'tracking the same evidence twice is idempotent');
+  assert.equal(ancestor.retiredTransportPending('retiring-worker'), true);
+  assert.equal(ancestor.retiredTransportPending('other-worker'), false);
+  assert.equal(foreign.retiredTransportPending('retiring-worker'), false);
+  assert.equal(standalone.retiredTransportPending('retiring-worker'), false);
+  first.resolve();
+  await first.promise;
+  assert.equal(ancestor.retiredTransportPending('retiring-worker'), true, 'one exit cannot confirm another retired transport');
+  const remaining = [...scoped.pendingRetirements].find((retirement) => retirement.pending);
+  standalone.trackRetirement(remaining);
+  assert.equal(otherStandalone.retiredTransportPending('retiring-worker'), false, 'missing contexts never share a tracker');
+  second.resolve();
+  await Promise.all([scoped.retirement, standalone.retirement]);
+  assert.equal(scoped.pendingRetirements.size, 0);
+  assert.equal(ancestor.retiredTransportPending('retiring-worker'), false);
+  assert.equal(standalone.retiredTransportPending('retiring-worker'), false);
+});
+
+test('client retirement requires the exact process exit after an immediate root kill', async () => {
+  const { EventEmitter } = require('node:events');
+  const client = new AppServerClient({ launcher: process.execPath, fixedVersion: '0.179.0' });
+  const kills = [];
+  const proc = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null,
+    stdin: { end() {} }, kill(signal) { kills.push(signal); this.killed = true; } });
+  client.proc = proc;
+  client.dispose();
+  assert.deepEqual(kills, ['SIGKILL']);
+  assert.equal(client.proc, null);
+  let retired = false;
+  const confirmation = client.retired.then(() => { retired = true; });
+  await Promise.resolve();
+  assert.equal(retired, false, 'a successful kill request does not establish exit');
+  client.dispose();
+  assert.equal(client.pendingRetirements.size, 1, 'repeated disposal retains the same process confirmation');
+  proc.emit('exit', null, 'SIGKILL');
+  await confirmation;
+  assert.equal(retired, true);
+  assert.equal(client.pendingRetirements.size, 0);
+  for (const proc of [null, { exitCode: 0 }, { exitCode: null, signalCode: 'SIGKILL' }]) {
+    const exited = new AppServerClient({ launcher: process.execPath, fixedVersion: '0.179.0' });
+    exited.proc = proc;
+    exited.dispose();
+    await exited.retired;
+    assert.equal(exited.pendingRetirements.size, 0);
+  }
+  const unobservable = new AppServerClient({ launcher: process.execPath, fixedVersion: '0.179.0' });
+  unobservable.proc = { exitCode: null, kill() {} };
+  unobservable.dispose();
+  await Promise.resolve();
+  assert.equal(unobservable.pendingRetirements.size, 1, 'a fake process without exit events cannot certify termination');
+});
+
+test('unconfirmed retirement blocks negative start proof through replacement and restored owners', async (t) => {
+  for (const retirement of ['suspend', 'dispose', 'release']) {
+    await t.test(retirement, async (st) => {
+      const f = fixture();
+      const id = 'relay-held-retirement';
+      const header = relayHeader(id, f.cwd);
+      const stateDir = path.join(f.root, 'state');
+      const make = () => setupBroker(f, header, stateDir, { rpcTimeoutMs: 120 });
+      const old = make();
+      st.after(() => old.dispose());
+      const messages = [userMsg('held-start', 'WAIT_FOR_TRANSPORT_EXIT')];
+      writeControl(f, { acceptStartDelay: 10000 });
+      assert.equal((await old.step({ sessionId: id, messages, exec: execOf(id) })).status, 'uncertain');
+      const state = old.getState(id);
+      const clientId = state.inflightOp.clientId;
+      const gate = deferred();
+      st.after(gate.resolve);
+      Object.defineProperty(state.runtime.client, 'retired', { get: () => gate.promise });
+      if (retirement === 'release') await old.releaseChild(id);
+      else old[retirement]();
+      assert.equal(old.retiredTransportPending(id), true);
+      assert.equal(old.retiredTransportPending('unrelated-child'), false);
+      const replacement = make();
+      st.after(() => replacement.dispose());
+      replacement.activate(old);
+      writeControl(f, {});
+      const first = await replacement.step({ sessionId: id, messages, exec: execOf(id) });
+      assert.equal(first.status, 'uncertain');
+      assert.equal(replacement.getState(id).inflightOp.clientId, clientId);
+      assert.equal(replacement.getState(id).processedIds.has('held-start'), true);
+      let active = replacement;
+      if (retirement === 'suspend') {
+        replacement.suspend();
+        old.activate(replacement);
+        active = old;
+        assert.equal((await active.step({ sessionId: id, messages, exec: execOf(id) })).status, 'uncertain');
+      }
+      const current = active.getState(id);
+      const since = current.uncertainSince;
+      assert.equal((await active.step({ sessionId: id, messages, exec: execOf(id) })).status, 'uncertain');
+      assert.equal(current.uncertainSince, since);
+      assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 1);
+      if (retirement === 'suspend') {
+        current.uncertainSince = Date.now() - active.uncertainBudgetMs - 1000;
+        const failed = await active.step({ sessionId: id, messages, exec: execOf(id) });
+        assert.equal(failed.status, 'failed');
+        assert.match(failed.text, /reconciliation budget.*No duplicate request was sent/);
+        assert.equal(current.inflightOp.clientId, clientId);
+        assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 1);
+      }
+      gate.resolve();
+      await active.retirement;
+      assert.equal(active.retiredTransportPending(id), false);
+      await active.reconcilePendingState(current, current.runtime, f.cwd, null);
+      assert.equal(current.inflightOp, undefined, 'confirmed retirement allows authoritative non-delivery proof');
+      assert.equal(current.processedIds.has('held-start'), retirement === 'release', 'released inputs retain their cancellation tombstone');
+      assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 1);
+      if (retirement !== 'release') {
+        assert.equal((await driveUntilSettled(active, id, messages)).status, 'completed');
+        assert.equal(readTranscript(f).filter((entry) => entry.method === 'turn/start').length, 2);
+      }
+    });
+  }
+});
+
+test('retiring a process before start acceptance permits history-based recovery on the same thread', async (t) => {
+  for (const retirement of ['process exit', 'Host handoff', 'cold restore']) {
+    await t.test(retirement, async (st) => {
+      const f = fixture();
+      const id = 'relay-retired-start-transport';
+      const header = relayHeader(id, f.cwd);
+      const stateDir = path.join(f.root, 'state');
+      const broker = setupBroker(f, header, stateDir, { rpcTimeoutMs: 120 });
+      st.after(() => broker.dispose());
+      writeControl(f, { acceptStartDelay: 10000 });
+      const messages = [userMsg('retired-start', 'RECOVER_AFTER_START_PROCESS_EXIT')];
+      assert.equal((await broker.step({ sessionId: id, messages, exec: execOf(id) })).status, 'uncertain');
+      const state = broker.getState(id);
+      const threadId = state.threadId;
+      const client = state.runtime.client;
+      const generation = state.inflightTransport.generation;
+      let recovered = broker;
+      if (retirement === 'process exit') {
+        client.proc.kill();
+        await until(() => client.proc === null, 'original app-server process exit');
+      } else if (retirement === 'Host handoff') {
+        broker.suspend();
+        assert.equal(state.inflightTransport, undefined);
+        broker.activate();
+      } else {
+        broker.dispose();
+        recovered = setupBroker(f, header, stateDir, { rpcTimeoutMs: 120 });
+        st.after(() => recovered.dispose());
+        assert.equal(recovered.getState(id).inflightTransport, undefined);
+      }
+      writeControl(f, {});
+      const completed = await driveUntilSettled(recovered, id, messages);
+      const current = recovered.getState(id);
+      assert.equal(completed.status, 'completed');
+      assert.equal(completed.threadId, threadId);
+      if (retirement === 'process exit') assert.ok(client.generation > generation);
+      else {
+        assert.equal(client.disposed, true);
+        assert.notEqual(current.runtime.client, client);
+      }
+      assert.equal(current.inflightOp, undefined);
+      assert.equal(current.inflightTransport, undefined);
+      const starts = readTranscript(f).filter((entry) => entry.method === 'turn/start');
+      assert.equal(starts.length, 2, 'only the request sent to the exited process is retried');
+      assert.notEqual(starts[0].pid, starts[1].pid);
+      assert.equal(starts[0].params.clientUserMessageId, starts[1].params.clientUserMessageId);
+      const server = JSON.parse(fs.readFileSync(path.join(f.codexHome, 'state.json'), 'utf8'));
+      assert.equal(server.threads[threadId].turns.length, 1, 'exited process never accepted the original request');
+    });
+  }
+});
+
+test('start reconciliation retains the exact process until observed termination', async (t) => {
+  for (const retired of ['live', 'disposed', 'restarted', 'missing process', 'exited', 'signalled', 'killed', 'replaced client']) {
+    await t.test(retired, async (st) => {
+      const f = fixture();
+      const id = 'relay-start-transport-liveness';
+      const broker = setupBroker(f, relayHeader(id, f.cwd), path.join(f.root, 'state'));
+      st.after(() => broker.dispose());
+      const state = broker.ensureSession(id);
+      const client = { generation: 1, disposed: false, proc: { exitCode: null, killed: false },
+        async call() { return { data: [] }; } };
+      const runtime = { client, controller: { async ensureLoaded() {} } };
+      state.threadId = 'bound-thread';
+      state.phase = 'uncertain';
+      state.inflightOp = { kind: 'start', clientId: 'pending-client', messageIds: ['pending-input'], expectedPrevTurnId: null };
+      state.inflightTransport = { client, generation: 1, proc: client.proc };
+      state.processedIds.add('pending-input');
+      broker.resumeBoundThread = async () => {};
+      broker.store.persist = async () => {};
+      if (retired === 'disposed') client.disposed = true;
+      if (retired === 'restarted') client.generation += 1;
+      if (retired === 'missing process') client.proc = null;
+      if (retired === 'exited') client.proc.exitCode = 19;
+      if (retired === 'signalled') client.proc.signalCode = 'SIGKILL';
+      if (retired === 'killed') client.proc.killed = true;
+      if (retired === 'replaced client') runtime.client = { ...client };
+      await broker.reconcilePendingState(state, runtime, f.cwd, null);
+      const pending = !['exited', 'signalled'].includes(retired);
+      assert.equal(state.phase, pending ? 'uncertain' : 'idle');
+      assert.equal(Boolean(state.inflightOp), pending);
+      assert.equal(Boolean(state.inflightTransport), pending);
+      assert.equal(state.processedIds.has('pending-input'), pending);
+    });
+  }
+});
+
 test('abort during in-flight steer/turn interrupts Codex, stays aborted, and next fresh message can continue cleanly', async (t) => {
   const f = fixture();
   withCodexHome(t, f);
@@ -936,12 +1281,9 @@ test('app-server process crash during turn is reported without hanging and next 
   const broker = setupBroker(f, header, path.join(f.root, 'state'), { waitSliceMs: 2500 });
   t.after(() => broker.dispose());
 
-  const r = await broker.step({
-    sessionId: id,
-    messages: [userMsg('cr-1', JSON.stringify({ mode: 'crash' }))],
-    exec: execOf(id),
-  });
-  assert.ok(['failed', 'aborted', 'uncertain', 'completed'].includes(r.status) || r.status === 'running', `crash step returned cleanly: ${r.status}`);
+  const r = await driveUntilSettled(broker, id, [userMsg('cr-1', JSON.stringify({ mode: 'crash' }))]);
+  assert.equal(r.status, 'aborted');
+  assert.equal(r.codexStatus, 'interrupted');
   await new Promise((resolve) => setTimeout(resolve, 120));
   const tid = broker.getState(id).threadId;
   assert.ok(tid);
@@ -1366,6 +1708,39 @@ test('Stop before the first thread binding survives cold recovery and only fresh
   assert.equal(starts[0].params.input[0].text, 'FRESH_AFTER_UNBOUND_STOP');
 });
 
+test('Host handoff fences a pending first thread response before binding state', async (t) => {
+  for (const restored of [false, true]) {
+    await t.test(restored ? 'restored Host' : 'suspended Host', async (st) => {
+      const f = fixture();
+      const id = 'relay-handoff-pending-bind';
+      const broker = setupBroker(f, relayHeader(id, f.cwd), path.join(f.root, 'state'));
+      st.after(() => broker.dispose());
+      const runtime = broker.ensureRuntime(id);
+      const entered = deferred();
+      const release = deferred();
+      st.after(release.resolve);
+      runtime.controller.startThread = async () => {
+        entered.resolve();
+        await release.promise;
+        return 'retired-thread';
+      };
+      const pending = broker.step({ sessionId: id, messages: [userMsg('pending-input', 'Work before handoff')], exec: execOf(id) });
+      const rejected = assert.rejects(pending, { name: 'RelaySuspendedError' });
+      await entered.promise;
+      broker.suspend();
+      if (restored) broker.activate();
+      release.resolve();
+      await rejected;
+      const state = broker.getState(id);
+      assert.equal(state.threadId, null);
+      assert.equal(state.durableBound, false);
+      assert.equal(state.turnsOnThread, 0);
+      assert.equal(broker.store.snapshots.get(id)?.threadId || null, null);
+      assert.deepEqual(readTranscript(f), [], 'retired call cannot submit a turn');
+    });
+  }
+});
+
 test('Stop persists before a pending first thread response and does not cancel later inbox messages', async (t) => {
   for (const source of ['signal', 'abortChild', 'session-event']) {
     const f = fixture();
@@ -1450,7 +1825,12 @@ test('adapter metadata cannot overwrite a newer Session cursor before hydration 
     const header = relayHeader(id, f.cwd);
     const stateDir = path.join(f.root, 'state');
     fs.mkdirSync(stateDir);
-    fs.writeFileSync(path.join(stateDir, id + '.json'), JSON.stringify({ sessionId: id, threadId: 'original-thread', revision: 5, processedIds: ['stale-input'] }));
+    fs.writeFileSync(path.join(stateDir, id + '.json'), JSON.stringify({
+      schemaVersion: 2, relayAbiVersion: 1, sessionId: id, threadId: 'original-thread', durableBound: true,
+      revision: 5, phase: 'idle', turnSeq: 0, turnsOnThread: 0, processedCount: 1,
+      processedIds: ['stale-input'], cancelledInputIds: [], interruptPending: false, policyStopPending: false,
+      updatedAt: new Date().toISOString(),
+    }));
     const events = [];
     const add = (revision, input) => events.push({ type: 'plugin:dsh-subagent-codex-native/relay-state', ignorable: true, data: { sessionId: id, threadId: 'original-thread', revision, processedIds: [input] } });
     if (hasIntermediateRevision) add(6, 'intermediate-input');
