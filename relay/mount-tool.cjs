@@ -6,6 +6,7 @@ const { pathToFileURL } = require('node:url');
 const { isDeepStrictEqual } = require('node:util');
 
 const TOOL_SUBAGENT_PKG = '@deepseek-ai/dsh-tool-subagent';
+const mountOwners = new Set();
 
 function isToolSubagentRowName(name) {
   if (typeof name !== 'string') return false;
@@ -187,6 +188,7 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
   const safeDispose = async (fiber) => {
     if (!fiber || typeof fiber.dispose !== 'function') return;
     await fiber.dispose();
+    while (fiber.inertia) await fiber.inertia;
     if (fiber.uid !== null) throw new Error('delegation tool fiber did not release');
   };
 
@@ -195,6 +197,7 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
     handle.disposed = true;
     cancelMount?.();
     cleanupPromise = (async () => {
+      await handle.predecessor;
       // Close the injection before waiting for imports or restoring rows, so
       // late service arrivals cannot install another delegation tool.
       const failures = [];
@@ -224,32 +227,39 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
         }
       }
       if (failures.length) throw new AggregateError(failures, 'conflicting row restoration failed');
+      mountOwners.delete(handle);
     })();
     return cleanupPromise;
   };
   ctx.effect(() => cleanup, 'codex-native-relay.subagent-tool');
+  handle.cleanup = cleanup;
 
   const inject = ['tools', 'subagents'];
-  const prepareRows = async (scoped) => {
-    if (!loader || typeof loader.entries !== 'function') return null;
-    // entries() already includes nested Loader trees in stable Loader order.
-    const candidates = [...loader.entries()]
-      .filter((entry) => isToolSubagentRowName(entry.options?.name) && rowToolName(entry) === expected.toolName);
-    if (!candidates.length) return null;
+  const registrationScope = async (scoped) => {
     const anchor = scoped.get('profileContext')?.installAnchor
       || scoped.get('pluginPackages')?.resolution?.installAnchor;
+    if (!anchor && typeof loader?.import !== 'function') {
+      // A shared tools service alone does not prove an equal DSH scope.
+      return (active) => active === scoped;
+    }
     const load = anchor
       ? (name) => import(pathToFileURL(createRequire(anchor).resolve(name)).href)
       : (name) => loader.import(name);
     const [{ Context }, { scopeOf }] = await Promise.all([
       load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-scope'),
     ]);
-    const sameLayer = (active) => active && scoped[Context.root] !== undefined
+    return (active) => active && scoped[Context.root] !== undefined
       && active[Context.root] === scoped[Context.root]
       && active[Context.isolate]?.tools !== undefined
       && active[Context.isolate].tools === scoped[Context.isolate]?.tools
       && active.get('tools') !== undefined && scoped.get('tools') !== undefined
       && scopeOf(active) === scopeOf(scoped);
+  };
+  const prepareRows = async (scoped, sameLayer) => {
+    if (!loader || typeof loader.entries !== 'function') return null;
+    // entries() already includes nested Loader trees in stable Loader order.
+    const candidates = [...loader.entries()]
+      .filter((entry) => isToolSubagentRowName(entry.options?.name) && rowToolName(entry) === expected.toolName);
     const rows = [];
     for (const entry of candidates) {
       if (handle.disposed) return null;
@@ -320,7 +330,18 @@ async function mountRelaySubagentTool(ctx, relay, logger) {
         if (handle.disposed || done || initializing) return;
         initializing = true;
         const initialize = async () => {
-          const keeper = await prepareRows(scoped);
+          const sameLayer = await registrationScope(scoped);
+          if (handle.disposed || done) return;
+          const previous = [...mountOwners].findLast((owner) => owner.toolName === expected.toolName && sameLayer(owner.context));
+          handle.context = scoped;
+          handle.toolName = expected.toolName;
+          mountOwners.add(handle);
+          // Retire the exact previous registration before taking its name. Its
+          // idempotent cleanup also releases row ownership for the new mount.
+          handle.predecessor = previous?.cleanup();
+          await handle.predecessor;
+          if (handle.disposed || done) return;
+          const keeper = await prepareRows(scoped, sameLayer);
           if (handle.disposed || done) return;
           if (keeper) {
             result.reused = true;

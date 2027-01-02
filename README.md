@@ -69,6 +69,8 @@ The public `approval_mode` is `dsh-auxiliary-review` while the reviewer is ready
 
 Service removal or replacement invalidates the old reviewer and pending approvals. An unavailable or broken reviewer stays unavailable until reactive service reinitialization or a plugin reload creates a fresh usable reviewer. Failed or rejected approvals are never automatically retried.
 
+An approval arriving before the start response is reviewed once when its live turn matches the admitted task. Stale or foreign-turn requests remain denied, and policy changes, Stop, process exit and unload still revoke pending approvals.
+
 ### Native relay subagent mode (`relay.enabled: true`)
 
 When `relay.enabled` is `true`, the host registers:
@@ -92,6 +94,8 @@ In this mode `subagent_codex` is a **continuable DSH local subagent** (`spawn` p
 - Delegation is independent of the lead's selected execution host: Codex still runs locally, using the child's available local directory. Selecting a remote host does not move Codex, its credentials or its filesystem. Mounting scans all conflicting rows in the same registration scope and restores only changes still owned by this plugin when it unloads.
 - Each relay child has a fixed model route. If its model selector is changed, execution fails before another model is called and explains how to restore the configured relay route. DSH compaction is rejected for relay children, including requests using a separate summarization model; Codex manages its own history. The selector itself remains editable.
 - With `relay.enabled: true` the six direct tools are hidden by default; set `directTools: 'always'` or `relay.exposeDirectTools: true` to expose them alongside the relay.
+- Reloading can overlap plugin instances: relay registrations transfer to the newest owner, and unloading an older instance cannot remove the active replacement. Unloading the replacement first restores a still-live Host owner; final unload restores the owned legacy rows without YAML writes. Unload fences pending recovery and persistence without recording a user Stop or certifying a worker result; the next owner re-verifies server history.
+- Ownership follows the actual DSH registration scope: root and child-scope Hosts coexist, share adapter and preset registrations, and route each child Session to its owning broker. Each scope keeps one delegation tool and unloads independently. A restored Host discards cached result authority and call receipts, reloads persisted inputs and pending operations, and verifies the latest complete server turn before returning a worker result or accepting fresh work. Calls queued before handoff cannot execute after restoration; Session abort handlers observe lifecycle rejections and report unexpected failures. A Stop pending before handoff retains its historical cancellation IDs while fresh inputs after restoration remain deliverable; late Stop completion cannot alter the restored lifecycle.
 - Scope of the first relay version: text prompts and lead-to-child messaging. Reverse Codex-to-DSH collaboration tools, Team/workflow integration, structured output, multimodal inputs, model switching per child, and Codex internal transcript display are intentionally not included.
 
 When `relay.enabled` is `false` (default), this plugin does not mount `subagent_codex`. The six direct tools work as documented below and require the same auxiliary approval setup.

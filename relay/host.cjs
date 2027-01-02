@@ -13,6 +13,40 @@ const { RelayBroker } = require('./broker.cjs');
 const { RelayLlmAdapter, assertRelayRoute } = require('./adapter.cjs');
 const { isDelegatedChildHeader } = require('./identity.cjs');
 const { mountRelaySubagentTool } = require('./mount-tool.cjs');
+const { RelayHostRegistry, scopeApi } = require('./host-registry.cjs');
+const hostOwners = new WeakMap();
+
+// Registration fibers can move while a still-live predecessor keeps its broker.
+// Serialize removal and installation so neither Cordis nor DSH sees duplicates.
+function updateHost(slot) {
+  const update = async () => {
+    let next = slot.owners.findLast((owner) => !owner.disposed);
+    if (slot.active === next) return;
+    const old = slot.active;
+    slot.active = undefined;
+    if (old) {
+      old.broker.suspend();
+      slot.previous = old.broker;
+    }
+    if (old?.fiber) {
+      await old.fiber.dispose();
+      while (old.fiber.inertia) await old.fiber.inertia;
+      old.fiber = undefined;
+      old.installed = undefined;
+    }
+    next = slot.owners.findLast((owner) => !owner.disposed);
+    if (!next) return;
+    next.broker.activate(slot.previous);
+    next.fiber = next.ctx.plugin({
+      name: 'codex-native-relay-host-owner',
+      apply(child) { next.installed = registerRelayHost(child, next.config, next.broker, next.registry); },
+    });
+    slot.active = next;
+    await next.fiber.await();
+  };
+  slot.tail = slot.tail.then(update, update);
+  return slot.tail;
+}
 
 function nonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
@@ -105,10 +139,59 @@ function applyRelayHost(ctx, config, options = {}) {
   const deps = options.deps || options;
   const shareAux = typeof options.shareAux === 'function' ? options.shareAux : undefined;
   const broker = new RelayBroker({ config, baseConfig: config, deps, logger, ctx, shareAux });
-  ctx.provide(SERVICE_NAME, broker);
-  ctx.effect(() => () => broker.dispose(), 'codex-native-relay.broker');
+  broker.suspend();
+  const root = ctx[Symbol.for('cordis.root')] || ctx;
+  const rootLabel = root[Symbol.for('cordis.isolate')]?.[SERVICE_NAME];
+  const label = ctx[Symbol.for('cordis.isolate')]?.[SERVICE_NAME];
+  const key = !label || label === rootLabel ? SERVICE_NAME : label;
+  let owners = hostOwners.get(root);
+  if (!owners) hostOwners.set(root, owners = new Map());
+  const owner = { ctx, config, broker, disposed: false };
+  let slot;
+  let registry;
+  if (!owners.has(key)) owners.set(key, scopeApi(ctx).then((scopes) => new RelayHostRegistry(ctx, label, scopes)));
+  ctx.effect(() => async () => {
+    owner.disposed = true;
+    broker.dispose();
+    if (!slot) { await ready.catch(() => {}); return; }
+    registry.owners.delete(owner);
+    slot.owners = slot.owners.filter((entry) => entry !== owner);
+    await updateHost(slot);
+    if (!slot.owners.length) registry.slots.delete(owner.scope);
+    await registry.releaseService();
+  }, 'codex-native-relay.owner');
+  const ready = (async () => {
+    registry = await owners.get(key);
+    if (owner.disposed) return;
+    owner.registry = registry;
+    owner.scope = registry.scopes.scopeOf(ctx);
+    slot = registry.slots.get(owner.scope);
+    if (!slot) registry.slots.set(owner.scope, slot = { owners: [], active: undefined, tail: Promise.resolve() });
+    slot.owners.push(owner);
+    registry.owners.add(owner);
+    broker.ownsSession = (id) => registry.brokerForSession(id) === broker;
+    await registry.ensureService();
+    await updateHost(slot);
+  })();
+  ready.catch((err) => {
+    if (!owner.disposed) logger?.warn?.(`codex-native-relay: host registration failed: ${String(err?.message || err)}`);
+  });
+  return { broker, ready, relayToolStatus: () => owner.installed?.relayToolStatus(),
+    shareAuxToWorkers() {
+      for (const state of broker.sessions.values()) {
+        try { if (state.runtime) shareAux?.(state.runtime.controller); } catch {}
+      }
+    } };
+}
+
+function registerRelayHost(ctx, config, broker, registry) {
+  const relay = config.relay;
+  const logger = ctx.logger;
+  broker.noteSubagentTool({});
+  broker.notePreset({ registered: false });
   ctx.on('llm/stream', (request, next) => {
     const sessionId = request?.sessionId === undefined ? undefined : String(request.sessionId);
+    if (sessionId === undefined || registry.brokerForSession(sessionId) !== broker) return next();
     const header = sessionId === undefined ? undefined : broker.sessionHeader(sessionId);
     if (!isDelegatedChildHeader(header, relay.preset)
       || (header.id !== undefined && String(header.id) !== sessionId)) return next();
@@ -118,14 +201,6 @@ function applyRelayHost(ctx, config, options = {}) {
     assertRelayRoute(request, relay);
     return next();
   }, { prepend: true });
-
-  const runtimes = new Set();
-  const originalEnsure = broker.ensureRuntime.bind(broker);
-  broker.ensureRuntime = (sessionId) => {
-    const runtime = originalEnsure(sessionId);
-    runtimes.add(runtime);
-    return runtime;
-  };
 
   const adapter = new RelayLlmAdapter({
     broker,
@@ -142,8 +217,8 @@ function applyRelayHost(ctx, config, options = {}) {
       let disposeAdapter;
       let disposePreset;
       try {
-        disposeAdapter = child.llm.registerAdapter([relay.provider], adapter);
-        disposePreset = await child.agentPresets.register(relayPresetDefinition(relay));
+        disposeAdapter = await registry.acquireAdapter(child, relay.provider, adapter);
+        disposePreset = await registry.acquirePreset(child, relayPresetDefinition(relay));
         broker.notePreset({ registered: true, error: undefined });
         logger?.info?.(`codex-native-relay: adapter ${relay.provider}/${relay.model} and preset ${relay.preset} registered`);
         settleRegistration({ ok: true });
@@ -154,7 +229,7 @@ function applyRelayHost(ctx, config, options = {}) {
         if (disposePreset) {
           try { await disposePreset(); } catch {}
         }
-        try { disposeAdapter?.(); } catch {}
+        try { await disposeAdapter?.(); } catch {}
         settleRegistration({ ok: false, error: message });
         throw err;
       }
@@ -162,7 +237,7 @@ function applyRelayHost(ctx, config, options = {}) {
         if (disposePreset) {
           try { await disposePreset(); } catch {}
         }
-        try { disposeAdapter?.(); } catch {}
+        try { await disposeAdapter?.(); } catch {}
       };
     }, 'codex-native-relay.host');
   });
@@ -194,12 +269,6 @@ function applyRelayHost(ctx, config, options = {}) {
   return {
     broker,
     relayToolStatus: () => relayToolHandle,
-    shareAuxToWorkers() {
-      if (typeof shareAux !== 'function') return;
-      for (const runtime of runtimes) {
-        try { shareAux(runtime.controller); } catch {}
-      }
-    },
   };
 }
 

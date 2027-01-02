@@ -1380,6 +1380,7 @@ class Controller {
   }
 
   onEvent(ev) {
+    if (this.lifetimeCtrl.signal.aborted) return;
     if (ev.type === '_exit') {
       for (const s of this.threads.values()) {
         if (s.status === 'inProgress') {
@@ -1465,6 +1466,7 @@ class Controller {
     };
     if (model) params.model = model;
     const res = await this.client.call('thread/start', params, 30000, undefined, sendGuard);
+    this.lifetimeCtrl.signal.throwIfAborted();
     const id = res?.thread?.id;
     if (!id) throw new Error('thread/start returned no thread id');
     const s = this.ensureState(id, true);
@@ -1490,6 +1492,7 @@ class Controller {
 
   async hydrateLatestTurn(tid, s, timeoutMs = 6000) {
     const turns = await this.fetchLatestTurns(tid, 1, timeoutMs);
+    this.lifetimeCtrl.signal.throwIfAborted();
     if (!turns.length) return null;
     const last = turns[0];
     s.lastTurnStatuses[last.id] = last.status || 'completed';
@@ -1524,6 +1527,7 @@ class Controller {
   // Deduplicated, separately-locked resume so codex_wait/steer/interrupt never block behind a long codex_run turn wait.
   async ensureLoaded(threadId, { cwd, model, sendGuard } = {}, signal) {
     return acquireKeyedLock(this.loadLocks, threadId, async () => {
+      this.lifetimeCtrl.signal.throwIfAborted();
       const s = this.ensureState(threadId, true);
       let explicitCwd = null;
       if (cwd !== undefined) {
@@ -1555,6 +1559,7 @@ class Controller {
         }
         throw err;
       }
+      this.lifetimeCtrl.signal.throwIfAborted();
       if ((!sendGuard || !explicitCwd) && res && typeof res.cwd === 'string') {
         try { s.cwd = this.confineCwd(res.cwd); s.cwdKnown = true; } catch {}
       }
@@ -1572,6 +1577,7 @@ class Controller {
         // `inProgress` turn returned by thread/resume is therefore stale (crash recovery) and must be
         // marked interrupted so the caller can start the next turn on this thread.
         const last = await this.hydrateLatestTurn(threadId, s, 5000).catch(() => null);
+        this.lifetimeCtrl.signal.throwIfAborted();
         if (last && last.status === 'inProgress') {
           s.lastTurnStatuses[last.id] = 'interrupted';
           s.activeTurnId = null;
@@ -1584,6 +1590,7 @@ class Controller {
       } else {
         await this.reconcileActiveTurn(threadId, s).catch(() => {});
       }
+      this.lifetimeCtrl.signal.throwIfAborted();
       return s;
     }, signal);
   }
@@ -1601,6 +1608,7 @@ class Controller {
 
   async reconcileActiveTurn(tid, s) {
     const last = await this.hydrateLatestTurn(tid, s, 5000);
+    this.lifetimeCtrl.signal.throwIfAborted();
     if (last && last.status === 'inProgress') {
       s.activeTurnId = last.id;
       s.turnId = last.id;
@@ -1626,6 +1634,7 @@ class Controller {
     if (!s || !turnId) return;
     if (s.items.some((it) => it.turnId === turnId && it.phase === 'completed')) return;
     const turns = await this.fetchLatestTurns(tid, 5, 8000);
+    this.lifetimeCtrl.signal.throwIfAborted();
     const found = turns.find((t) => t.id === turnId);
     if (found) {
       s.lastTurnStatuses[found.id] = found.status || 'completed';
@@ -1643,12 +1652,14 @@ class Controller {
     this.attachContext(tid, exec);
     const turnId = await acquireKeyedLock(this.turnLocks, tid, async () => {
       await this.ensureLoaded(tid, { cwd, model, sendGuard }, signal);
+      this.lifetimeCtrl.signal.throwIfAborted();
       signal?.throwIfAborted?.();
       const s = this.ensureState(tid, true);
 
       // Authoritative busy check with server (prevents silently steering into a lingering turn).
       if (s.status === 'inProgress' || s.activeTurnId) {
         const latest = await this.getServerLatestTurn(tid, 5000);
+        this.lifetimeCtrl.signal.throwIfAborted();
         if (latest && latest.status === 'inProgress') {
           s.activeTurnId = latest.id;
           s.turnId = latest.id;
@@ -1674,13 +1685,19 @@ class Controller {
       let turnStartSent = false;
       try {
         turnStartSent = true;
-        r = await this.client.call('turn/start', params, timeoutMs, signal, sendGuard);
+        r = await this.client.call('turn/start', params, timeoutMs, signal, (method, payload) => {
+          this.lifetimeCtrl.signal.throwIfAborted();
+          sendGuard?.(method, payload);
+          s.originalTaskGoal = prompt;
+        });
       } catch (err) {
+        this.lifetimeCtrl.signal.throwIfAborted();
         if (signal?.aborted && turnStartSent) {
           // This call held the turn lock and verified the thread idle before sending. If the server did start
           // a turn despite the lost/aborted response, interrupt only that newly started turn.
           try {
             const latest = await this.getServerLatestTurn(tid, 3000);
+            this.lifetimeCtrl.signal.throwIfAborted();
             if (latest && latest.status === 'inProgress') {
               const st = this.ensureState(tid, true);
               st.turnId = latest.id;
@@ -1694,6 +1711,7 @@ class Controller {
         try { err.turnRpcSent = !err.rpcNotSent; } catch {}
         throw err;
       }
+      this.lifetimeCtrl.signal.throwIfAborted();
       const myTurnId = r?.turn?.id;
       if (!myTurnId) throw new Error('turn/start returned no turn id');
 
@@ -2072,6 +2090,7 @@ class Controller {
   // -------------------------------------------------------------------------
   async handleServerRequest(rawId, method, params, proc, gen) {
     const isStale = () => this.client.proc !== proc || this.client.generation !== gen || this.lifetimeCtrl.signal.aborted;
+    if (isStale()) return;
 
     if (method === 'attestation/generate') {
       this.client.respondErrorTo(proc, rawId, -32601, 'attestation not enabled'); return;
@@ -2290,6 +2309,7 @@ class Controller {
 
       let verdict;
       const guardTimer = setInterval(() => {
+        if (isStale()) return;
         if ((!reviewerCurrent() || !policyCurrent()) && !paEntry.resolved) {
           paEntry.resolved = true;
           entryAbort.abort(new Error('approval reviewer or policy changed during review'));
@@ -2306,9 +2326,9 @@ class Controller {
         this.lifetimeCtrl.signal.removeEventListener('abort', linkAbort);
         entryAbort.signal.removeEventListener('abort', onCancel);
         entryAbort.abort(); // abort underlying LLM call if we still hold it
-        s.reviewInProgress = Math.max(0, (s.reviewInProgress || 1) - 1);
+        if (!this.lifetimeCtrl.signal.aborted) s.reviewInProgress = Math.max(0, (s.reviewInProgress || 1) - 1);
         this.pendingApprovals.delete(approvalKey);
-        this.client.emitLocal('review-state');
+        if (!this.lifetimeCtrl.signal.aborted) this.client.emitLocal('review-state');
       }
 
       if (paEntry.resolved || isStale()) return; // already resolved by server or process died -> never reply!

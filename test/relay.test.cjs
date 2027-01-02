@@ -574,6 +574,7 @@ test('real Cordis relay guards reject switched routes and compaction before ordi
   const ctx = new Context();
   t.after(() => ctx.fiber.dispose());
   await ctx.plugin(LlmRuntime).await();
+  ctx.provide('profileContext', { installAnchor: path.join(installs[0], 'package.json') });
   const calls = { metadata: 0, stream: 0 };
   class OrdinaryAdapter extends LlmAdapter {
     providerInfo(provider) { return { id: provider, name: 'Ordinary test provider' }; }
@@ -594,7 +595,10 @@ test('real Cordis relay guards reject switched routes and compaction before ordi
     ['other-child', childHeader({ id: 'other-child', agentPreset: 'other-preset' })],
     ['ordinary-session', childHeader({ id: 'ordinary-session', origin: 'user' })],
   ]);
-  ctx.provide('sessions', { get: (id) => headers.has(id) ? { header: headers.get(id) } : undefined });
+  const sessions = new Map([...headers].map(([id, header]) => [id, { id, header }]));
+  const agents = new Map([...sessions].map(([id, session]) => [id, { id, session, ctx }]));
+  ctx.provide('sessions', { get: (id) => sessions.get(id) });
+  ctx.provide('agents', { get: (id) => agents.get(id) });
   ctx.provide('tools', { register() { return () => {}; } });
   let registrationReady;
   const registered = new Promise((resolve) => { registrationReady = resolve; });

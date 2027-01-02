@@ -61,12 +61,15 @@ class RelayBroker {
     this.locks = new Map();
     this.preset = { id: this.presetId, registered: false, error: undefined };
     this.disposed = false;
+    this.suspended = false;
+    this.lifecycleEpoch = 0;
     this.offEvents = [];
     this.workerEnv = Object.freeze({ ...(this.baseConfig.workerEnv || process.env) });
     this.policy = new RelayPolicy(this);
-    this.store = new RelayStateStore({ stateDir: this.stateDir, ctx, logger, recordApi,
+    this.storeOptions = { stateDir: this.stateDir, ctx, logger, recordApi,
       workspaceRoots: this.baseConfig.workspaceRoots, workerEnv: this.workerEnv,
-      resolveSessionContext: (id) => this.resolveSessionContext(id) });
+      resolveSessionContext: (id) => this.resolveSessionContext(id) };
+    this.store = this.createStore();
     // Seed lightweight known bindings synchronously so getState() reflects the
     // persisted thread id immediately after construction. hydrateState() still
     // merges Session plugin records and checks conflicts before the first step.
@@ -96,8 +99,10 @@ class RelayBroker {
   attachSessionListeners() {
     if (typeof this.ctx?.on !== 'function') return;
     const onEvent = (session, event) => {
+      if (this.disposed || this.suspended) return;
       const id = session?.id === undefined ? undefined : String(session.id);
       if (!id) return;
+      if (this.ownsSession && !this.ownsSession(id)) return;
       if (event?.type === 'turn/end' && event?.data?.reason?.kind === 'aborted') {
         const header = session.header;
         if (!isDelegatedChildHeader(header, this.presetId) || String(header.id) !== id) return;
@@ -107,6 +112,11 @@ class RelayBroker {
         if (Number.isSafeInteger(turn) && state.cancelledDshTurns.has(turn)) return;
         void this.abortChild(id, 'DSH turn aborted', {
           turn, messages: session.deriveMessages?.() || this.lastMessagesFor(state),
+        }).catch((error) => {
+          if ((this.disposed && error?.name === 'RelayDisposedError') || error?.name === 'RelaySuspendedError') return;
+          const message = `codex-native-relay: Session abort failed for ${id}: ${String(error?.message || error)}`;
+          if (this.logger?.warn) this.logger.warn(message);
+          else process.stderr.write(`${message}\n`);
         });
       }
       if (!this.sessions.has(id)) return;
@@ -146,10 +156,12 @@ class RelayBroker {
   }
 
   notePreset(result) {
+    if (this.disposed) return;
     this.preset = { ...this.preset, ...result };
   }
 
   noteSubagentTool(info) {
+    if (this.disposed) return;
     this.subagentTool = {
       mounted: Boolean(info?.mounted),
       reused: Boolean(info?.reused),
@@ -247,8 +259,21 @@ class RelayBroker {
 
   /** Hydrate state from durable session record + stateDir snapshot once per process. */
   async hydrateState(state) {
+    this.assertLive();
+    const epoch = this.lifecycleEpoch;
     if (state.loadedFromStore) return state;
     const loaded = await this.store.loadForSession(state.sessionId);
+    this.assertLifecycle(epoch);
+    if (state.threadId && loaded.threadId && state.threadId !== loaded.threadId) {
+      throw new Error('codex-native-relay: persisted threadId conflicts with the previous Host binding');
+    }
+    if (state.reloadAfterHandoff) {
+      state.inflightOp = loaded.inflightOp;
+      state.lastTurnId = loaded.lastTurnId || null;
+      state.activeTurnId = null;
+      state.turnsOnThread = loaded.turnsOnThread || 0;
+      state.reloadAfterHandoff = false;
+    }
     // Merge any in-memory state created by noteAdapterCall before first step.
     if (!state.threadId && loaded.threadId) state.threadId = loaded.threadId;
     state.durableBound = Boolean(state.durableBound || loaded.durableBound);
@@ -278,6 +303,7 @@ class RelayBroker {
   }
 
   noteAdapterCall(sessionId, details) {
+    this.assertLive();
     const state = this.ensureSession(sessionId);
     state.adapterCalls += 1;
     state.toolNames = Array.isArray(details.toolNames) ? details.toolNames : state.toolNames;
@@ -290,6 +316,7 @@ class RelayBroker {
   }
 
   nextToolCall(sessionId) {
+    this.assertLive();
     const state = this.ensureSession(sessionId);
     state.callSeq += 1;
     const call = {
@@ -332,6 +359,8 @@ class RelayBroker {
   }
 
   ensureRuntime(sessionId) {
+    this.assertLive();
+    const epoch = this.lifecycleEpoch;
     const state = this.ensureSession(sessionId);
     if (state.runtime) return state.runtime;
     if (!this.deps || typeof this.deps.AppServerClient !== 'function' || typeof this.deps.Controller !== 'function') {
@@ -346,6 +375,7 @@ class RelayBroker {
       },
       logger: this.logger,
       onEvent: (ev) => {
+        if (this.disposed || this.suspended || epoch !== this.lifecycleEpoch) return;
         if (ev?.type === '_exit') {
           // Mark local in-memory progress stale so next step resumes thread on a new process.
           if (state.phase === 'running') state.phase = 'uncertain';
@@ -411,10 +441,75 @@ class RelayBroker {
   }
 
   assertGeneration(state, generation, signal) {
+    this.assertLive();
+    if (generation < state.handoffGeneration) throw this.suspensionError();
     if (!this.disposed && !signal?.aborted && !state.abortRequested && state.generation === generation) return;
     const err = new Error('Codex relay operation was cancelled before completion.');
     err.name = 'AbortError';
     throw err;
+  }
+
+  assertLive() {
+    if (this.suspended && !this.disposed) throw this.suspensionError();
+    if (!this.disposed) return;
+    const err = new Error('codex-native-relay: broker is disposed');
+    err.name = 'RelayDisposedError';
+    throw err;
+  }
+
+  suspensionError() {
+    const err = new Error('codex-native-relay: Host registration was suspended');
+    err.name = 'RelaySuspendedError';
+    return err;
+  }
+
+  assertLifecycle(epoch) {
+    this.assertLive();
+    if (epoch !== this.lifecycleEpoch) throw this.suspensionError();
+  }
+
+  createStore(previousDirectory) {
+    const epoch = this.lifecycleEpoch;
+    return new RelayStateStore({ ...this.storeOptions, previousDirectory, lifecycleGuard: () => this.assertLifecycle(epoch) });
+  }
+
+  suspend() {
+    if (this.disposed || this.suspended) return;
+    this.suspended = true;
+    this.lifecycleEpoch += 1;
+    for (const state of this.sessions.values()) {
+      state.handoffGeneration = ++state.generation;
+      state.authority = undefined;
+      state.adapterCallReceipt = undefined;
+      state.loadedFromStore = false;
+      state.reloadAfterHandoff = true;
+      state.startAdmission = undefined;
+      try { state.turnAbortCtrl?.abort(this.suspensionError()); } catch {}
+      // Stop admission belongs to the retiring lifecycle. Keep historical
+      // cancellation ids; hydration reloads the latest durable stop intent.
+      state.abortRequested = false;
+      state.cancellationGeneration = undefined;
+      state.cancellationPersistenceError = undefined;
+      state.cancellationWrite = undefined;
+      state.pendingInterruptPromise = undefined;
+      state.turnAbortCtrl = null;
+      try { state.runtime?.dispose(); } catch {}
+      state.runtime = null;
+      this.wakeAll(state);
+    }
+  }
+
+  activate(previous) {
+    this.suspended = false;
+    this.assertLive();
+    try {
+      const prior = previous?.store.trustedDirectory;
+      const directory = prior?.root === this.store.trustedDirectory?.root ? prior : this.store.trustedDirectory;
+      this.store = this.createStore(directory);
+    } catch (error) {
+      this.suspended = true;
+      throw error;
+    }
   }
 
   rememberCancelledInputs(state, messages = this.lastMessagesFor(state)) {
@@ -430,12 +525,14 @@ class RelayBroker {
   }
 
   saveCancellation(state) {
+    const epoch = this.lifecycleEpoch;
     // Capture ids now; later input may arrive while the RPC or child lock waits.
     const captured = { sessionId: state.sessionId, cancelledInputIds: new Set(state.cancelledInputIds) };
     let write;
     try { write = this.store.persistCancelledInputs(captured); }
     catch (err) { write = Promise.reject(err); }
     state.cancellationWrite = Promise.resolve(write).catch((err) => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) return false;
       state.cancellationPersistenceError = String(err?.message || err);
       this.logger?.warn?.(`codex-native-relay: cancellation state could not be persisted: ${state.cancellationPersistenceError}`);
       return false;
@@ -449,6 +546,8 @@ class RelayBroker {
   }
 
   observeCancellation(state, reason, { messages, turn } = {}) {
+    if (this.disposed) return;
+    const epoch = this.lifecycleEpoch;
     state.abortRequested = true;
     state.policyStopPending = false;
     const session = this.sessionOf(state.sessionId);
@@ -463,6 +562,7 @@ class RelayBroker {
     this.saveCancellation(state);
     if (state.loadedFromStore && state.threadId) {
       this.persistDurable(state, { flush: true }).catch((err) => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) return;
         state.cancellationPersistenceError = String(err?.message || err);
       });
     }
@@ -575,6 +675,8 @@ class RelayBroker {
    * never queued behind a hanging start/steer RPC).
    */
   async abortChild(sessionId, reason, observed) {
+    this.assertLive();
+    const epoch = this.lifecycleEpoch;
     const id = String(sessionId);
     const state = this.sessions.get(id);
     if (!state) return { interrupted: false, status: 'unknown' };
@@ -592,9 +694,11 @@ class RelayBroker {
     // Finalize state inside the child lock so a concurrent step cannot
     // overwrite 'aborted' back to 'completed' or start a new turn afterwards.
     await this.withChildLock(id, async () => {
+      this.assertLifecycle(epoch);
       await this.hydrateState(state);
       await this.finishAbortedStep(state, turnId);
     }).catch((err) => {
+      this.assertLifecycle(epoch);
       state.phase = 'uncertain';
       state.cancellationPersistenceError = String(err?.message || err);
     });
@@ -604,6 +708,7 @@ class RelayBroker {
     // child stopped while uncertain (inflightOp) is NOT permanently stuck in
     // aborted state; subsequent step() checks signal.aborted for its own call
     // lifetime and consults cancelledInputIds to avoid re-igniting pre-stop work.
+    this.assertLifecycle(epoch);
     if (state.generation === generation) state.abortRequested = false;
     return {
       interrupted: state.phase === 'aborted' && !state.interruptPending,
@@ -642,13 +747,17 @@ class RelayBroker {
   }
 
   async persistDurable(state, opts = {}) {
+    this.assertLive();
+    const epoch = this.lifecycleEpoch;
     await this.store.persist(state, { required: true, ...opts });
+    this.assertLifecycle(epoch);
   }
 
   ensureDurableBound(state) {
     if (!state.threadId || state.durableBound) return;
     state.durableBound = true;
     this.persistDurable(state, { flush: true, forceSession: true }).catch((err) => {
+      if (this.disposed) return;
       // Session record failed; stateDir snapshot already written synchronously.
       this.logger?.warn?.(`codex-native-relay: could not flush session record for ${state.sessionId}: ${String(err?.message || err)}`);
     });
@@ -668,6 +777,7 @@ class RelayBroker {
   }
 
   adapterSnapshot(sessionId) {
+    if (this.disposed || this.suspended) return undefined;
     const state = this.getState(sessionId);
     const authority = state?.authority;
     if (!authority || authority.session !== this.sessionOf(sessionId) || authority.runtime !== state.runtime
@@ -847,6 +957,7 @@ class RelayBroker {
 
   /** Start a fresh Codex turn on the bound thread for pending inputs. */
   async submitNewTurn(state, pending, cwd, signal, exec) {
+    const epoch = this.lifecycleEpoch;
     const runtime = state.runtime;
     const generation = state.generation;
     const snapshot = this.policy.read(state);
@@ -869,6 +980,7 @@ class RelayBroker {
         }
       }
       state.turnPolicy = snapshot;
+      if (method === 'turn/start') state.startAdmission = state.inflightOp;
       state.finalText = null;
       state.finalTurnId = null;
       state.authority = undefined;
@@ -900,6 +1012,7 @@ class RelayBroker {
       await this.persistDurable(state, { flush: true, guard: () => this.policy.guard(state, snapshot, generation, signal) });
       durableGuard = this.store.captureDurableGuard(state);
     } catch (err) {
+      this.assertLifecycle(epoch);
       state.inflightOp = undefined;
       this.unmarkIds(state, ids.filter((id) => !state.cancelledInputIds.has(id)));
       state.phase = 'idle';
@@ -908,6 +1021,7 @@ class RelayBroker {
     try {
       this.assertGeneration(state, generation, turnSignal);
     } catch (err) {
+      this.assertLifecycle(epoch);
       // The intent was recorded but no RPC was sent. Consume cancelled inputs
       // without leaving a fictitious uncertain submission to reconcile.
       this.rememberCancelledInputs(state);
@@ -927,6 +1041,7 @@ class RelayBroker {
       }, { agent: exec?.agent });
     } catch (err) {
       this.assertGeneration(state, generation, turnSignal);
+      state.startAdmission = undefined;
       const cls = classifyRpcFailure(err, turnSignal, 'start');
       if (cls === 'confirmed-start') {
         turnId = err.turnId;
@@ -979,6 +1094,7 @@ class RelayBroker {
       return undefined;
     }
     this.assertGeneration(state, generation, turnSignal);
+    state.startAdmission = undefined;
 
     // turn/start returned normally; clear write-ahead intent.
     state.inflightOp = undefined;
@@ -1009,6 +1125,7 @@ class RelayBroker {
    *  - { uncertain: true }  when outcome could not be confirmed and must not be resent.
    */
   async submitSteer(state, pending, targetTurnId, signal) {
+    const epoch = this.lifecycleEpoch;
     const runtime = state.runtime;
     const generation = state.generation;
     const snapshot = this.policy.read(state);
@@ -1039,6 +1156,7 @@ class RelayBroker {
       await this.persistDurable(state, { flush: true, guard: sendGuard });
       durableGuard = this.store.captureDurableGuard(state);
     } catch (err) {
+      this.assertLifecycle(epoch);
       state.inflightOp = undefined;
       this.unmarkIds(state, ids.filter((id) => !state.cancelledInputIds.has(id)));
       throw err;
@@ -1046,6 +1164,7 @@ class RelayBroker {
     try {
       this.assertGeneration(state, generation, turnSignal);
     } catch (err) {
+      this.assertLifecycle(epoch);
       this.rememberCancelledInputs(state);
       state.inflightOp = undefined;
       throw err;
@@ -1118,7 +1237,8 @@ class RelayBroker {
   }
 
   async step({ sessionId, messages, exec, visibleTools, hiddenToolsVisible }) {
-    if (this.disposed) throw new Error('codex-native-relay: broker is disposed');
+    this.assertLive();
+    const epoch = this.lifecycleEpoch;
     const id = String(sessionId || '');
     if (!id) throw new Error('codex_relay_step requires a child session id');
     this.verifyChild(id, exec);
@@ -1131,12 +1251,16 @@ class RelayBroker {
     admittedState.pendingStepInputs.add(admittedInputs);
     const signalAtAdmission = exec?.signal;
     const turnAtAdmission = this.dshTurnOf(sessionAtAdmission);
-    const onAbort = () => this.observeCancellation(admittedState, 'relay tool signal aborted', { messages: admittedMessages, turn: turnAtAdmission });
+    const onAbort = () => {
+      if (!this.disposed && epoch === this.lifecycleEpoch) {
+        this.observeCancellation(admittedState, 'relay tool signal aborted', { messages: admittedMessages, turn: turnAtAdmission });
+      }
+    };
     signalAtAdmission?.addEventListener('abort', onAbort, { once: true });
     if (signalAtAdmission?.aborted) onAbort();
 
     return this.withChildLock(id, async () => {
-      if (this.disposed) throw new Error('codex-native-relay: broker is disposed');
+      this.assertLifecycle(epoch);
       const state = this.ensureSession(id);
       state.toolCalls += 1;
       state.updatedAt = new Date().toISOString();
@@ -1409,11 +1533,13 @@ class RelayBroker {
         if (fallbackReport) return await this.finishStepSnapshot(state, fallbackReport, signal);
         return this.idleSnapshot(state, cwd);
       } catch (err) {
+        this.assertLifecycle(epoch);
+        if (err?.name === 'RelaySuspendedError') throw err;
         // Only treat errors as cancellation when the signal was actually aborted
         // or an abort was explicitly requested on this generation. A stale
         // state.phase==='aborted' from a PREVIOUS turn must never mask a genuine
         // submission error for new post-stop instructions.
-        if (this.disposed || state.generation !== genAtEntry || signal?.aborted || state.abortRequested || (err?.name === 'AbortError' && state.phase === 'aborted')) {
+        if (state.generation !== genAtEntry || signal?.aborted || state.abortRequested || (err?.name === 'AbortError' && state.phase === 'aborted')) {
           return this.finishAbortedStep(state, state.lastTurnId);
         }
         if (err?.name === 'RelayPolicyChangedError') {
@@ -1431,6 +1557,7 @@ class RelayBroker {
         throw err;
       }
     }).then((result) => {
+      this.assertLifecycle(epoch);
       if (receipt && admittedState.adapterCallReceipt === receipt && result?.status === 'failed' && !this.adapterSnapshot(id)) {
         // A failed recovery operation cannot certify the worker's terminal state.
         // Keep its exact result on the current call receipt so the adapter stops.
@@ -1439,7 +1566,7 @@ class RelayBroker {
       }
       return result;
     }).finally(() => {
-      if (receipt && admittedState.adapterCallReceipt === receipt && receipt.session === this.sessionOf(id)) {
+      if (!this.disposed && epoch === this.lifecycleEpoch && receipt && admittedState.adapterCallReceipt === receipt && receipt.session === this.sessionOf(id)) {
         receipt.finished = true;
         receipt.runtime = admittedState.runtime;
         receipt.controller = admittedState.runtime?.controller;
@@ -1485,6 +1612,8 @@ class RelayBroker {
   }
 
   async confirmInterruption(state, turnId) {
+    this.assertLive();
+    const epoch = this.lifecycleEpoch;
     const runtime = state.runtime;
     const tid = state.threadId;
     const local = runtime?.controller?.threads?.get?.(tid);
@@ -1499,7 +1628,8 @@ class RelayBroker {
     const budget = Math.max(1, Math.min(6000, this.rpcTimeoutMs));
     const generation = state.generation;
     let active = true;
-    const current = () => active && state.generation === generation && state.interruptPending;
+    const current = () => !this.disposed && !this.suspended && epoch === this.lifecycleEpoch
+      && active && state.generation === generation && state.interruptPending;
     let timer;
     const run = async () => {
       const call = (method, params) => runtime.client.call(method, params, budget, null);
@@ -1528,6 +1658,7 @@ class RelayBroker {
     ]);
     active = false;
     clearTimeout(timer);
+    this.assertLifecycle(epoch);
     if (outcome.stopped && local && outcome.latest) {
       local.status = outcome.latest.status;
       local.activeTurnId = null;
@@ -1538,6 +1669,8 @@ class RelayBroker {
   }
 
   async finishAbortedStep(state, turnId) {
+    this.assertLive();
+    const epoch = this.lifecycleEpoch;
     const generation = state.generation;
     if (state.phase === 'aborted' && !state.interruptPending && !state.inflightOp
       && state.cancellationGeneration === generation) {
@@ -1557,10 +1690,12 @@ class RelayBroker {
     state.phase = 'uncertain';
     const persistCancellation = async () => {
       await this.saveCancellation(state);
+      this.assertLifecycle(epoch);
       if (!state.threadId) return;
       try {
         await this.persistDurable(state, { flush: true });
       } catch (err) {
+        this.assertLifecycle(epoch);
         state.cancellationPersistenceError = String(err?.message || err);
         this.logger?.warn?.(`codex-native-relay: cancellation state could not be persisted: ${state.cancellationPersistenceError}`);
       }
@@ -1568,9 +1703,11 @@ class RelayBroker {
     // Save the cancellation tombstones before awaiting any stop confirmation,
     // so a host crash while the server is unreachable cannot revive old input.
     await persistCancellation();
+    this.assertLifecycle(epoch);
     if (state.generation !== generation) return this.uncertainResult(state);
     state.pendingInterruptPromise = this.confirmInterruption(state, turnId);
     const confirmation = await state.pendingInterruptPromise;
+    this.assertLifecycle(epoch);
     if (state.generation !== generation) return this.uncertainResult(state);
     state.interruptPending = !confirmation.stopped;
     state.phase = confirmation.stopped ? 'aborted' : 'uncertain';
@@ -1667,6 +1804,7 @@ class RelayBroker {
   }
 
   recordFinal(sessionId, text) {
+    this.assertLive();
     const state = this.ensureSession(sessionId);
     state.displayText = text;
     state.updatedAt = new Date().toISOString();
@@ -1727,6 +1865,7 @@ class RelayBroker {
     // just close our app-server runtime (preserving thread history on disk).
     if (state.phase === 'running' || state.inflightOp) {
       await this.abortChild(id, 'child session released').catch(() => {});
+      this.assertLive();
     }
     if (state.runtime) {
       try { state.runtime.dispose(); } catch {}
@@ -1742,6 +1881,7 @@ class RelayBroker {
     }
     for (const state of this.sessions.values()) {
       state.abortRequested = true;
+      state.authority = undefined;
       state.generation = (state.generation || 0) + 1;
       try { state.turnAbortCtrl?.abort(new Error('broker disposed')); } catch {}
       this.wakeAll(state);

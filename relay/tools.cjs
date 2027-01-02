@@ -31,13 +31,16 @@ function renderRelayResult(value) {
 }
 
 function apply(ctx) {
-  const broker = ctx.get(SERVICE_NAME);
-  if (!broker) throw new Error('codex-native-relay-tools: host relay service is unavailable');
+  const service = ctx.get(SERVICE_NAME);
+  if (!service) throw new Error('codex-native-relay-tools: host relay service is unavailable');
+  const brokerFor = (id) => typeof service.brokerForSession === 'function' ? service.brokerForSession(id) : service;
   const tools = ctx.get('tools');
   if (!tools) throw new Error('codex-native-relay-tools: tools service is unavailable');
 
   ctx.on('agent/pre-step', async ({ agent, modelSelection }, next) => {
     const sessionId = agent?.id === undefined ? undefined : String(agent.id);
+    const broker = sessionId === undefined ? undefined : brokerFor(sessionId);
+    if (!broker) return next();
     const header = sessionId === undefined ? undefined : broker.sessionHeader(sessionId);
     if (!isDelegatedChildHeader(header, broker.presetId)
       || (header.id !== undefined && String(header.id) !== sessionId)) return next();
@@ -67,6 +70,8 @@ function apply(ctx) {
       if (!exec || !exec.agent) {
         throw new Error('codex_relay_step requires a calling child Agent');
       }
+      const broker = brokerFor(exec.agent.id);
+      if (!broker) throw new Error('codex_relay_step: no Host owns this child Session scope');
       if (args?.poll !== undefined && (!Number.isSafeInteger(args.poll) || args.poll < 1)) {
         throw new Error('codex_relay_step: poll must be a positive safe integer');
       }

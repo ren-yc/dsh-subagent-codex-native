@@ -383,9 +383,20 @@ test('reactive auxiliary dependency changes revoke pending relay approvals and p
   const agent = { id: session.id, session, ctx: { get: () => undefined } };
   const sessions = new Map([[session.id, session]]), agents = new Map([[agent.id, agent]]);
   const c = context({ sessions: { get: id => sessions.get(id) }, agents: { get: id => agents.get(id) } });
+  c.ctx.plugin = definition => {
+    const effects = [];
+    const child = { ...c.ctx, effect(fn) { effects.push(fn()); } };
+    const initialized = Promise.resolve(definition.apply(child));
+    return { uid: 1, await: () => initialized, async dispose() {
+      if (this.uid === null) return;
+      this.uid = null;
+      await initialized;
+      for (const effect of effects.reverse()) { const cleanup = await effect; if (typeof cleanup === 'function') await cleanup(); }
+    } };
+  };
   t.after(() => c.dispose());
   plugin.apply(c.ctx, { workspaceRoots: [f.cwd], launcher: process.execPath, directTools: 'always', relay: { enabled: true, registerSubagentTool: false } });
-  const broker = c.ctx.get(SERVICE_NAME);
+  const broker = await until(() => c.ctx.get(SERVICE_NAME)?.broker, 'relay Host service registration');
   const worker = broker.ensureRuntime(session.id).controller;
   const workers = [worker];
   const newWorker = suffix => {
@@ -418,7 +429,8 @@ test('reactive auxiliary dependency changes revoke pending relay approvals and p
   assertWorkers('ready', old);
   const state = broker.getState(session.id);
   Object.assign(state, { threadId: 'aux-thread', lastTurnId: 'aux-turn', activeTurnId: 'aux-turn', turnPolicy: broker.policy.read(state) });
-  Object.assign(worker.ensureState(state.threadId, true), { cwd: f.cwd, turnId: state.activeTurnId });
+  Object.assign(worker.ensureState(state.threadId, true), { cwd: f.cwd, turnId: state.activeTurnId,
+    activeTurnId: state.activeTurnId, status: 'inProgress', loaded: true, loadedGen: worker.client.generation });
   const replies = [];
   worker.client.respondTo = (_proc, _id, result) => { replies.push(plain(result)); return true; };
   const pending = worker.handleServerRequest('pending', 'item/commandExecution/requestApproval', { threadId: state.threadId, turnId: state.activeTurnId, command: 'npm test', cwd: f.cwd }, worker.client.proc, worker.client.generation);

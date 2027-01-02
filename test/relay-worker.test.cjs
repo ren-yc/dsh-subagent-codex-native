@@ -43,6 +43,163 @@ function userMsg(id, text) {
   return { id, role: 'user', source: { kind: 'agent-message' }, content: [{ type: 'text', text }] };
 }
 
+test('Session abort listener observes disposal rejection after a held child lock', async (t) => {
+  const f = fixture();
+  const header = makeHeader('event-abort-disposal', f.cwd);
+  const events = new Map();
+  const persistence = sessionPersistenceFixture(header);
+  persistence.ctx.on = (name, callback) => { events.set(name, callback); return () => events.delete(name); };
+  const diagnostics = [];
+  const broker = new RelayBroker({ config: { workspaceRoots: [f.cwd], workerEnv: f.workerEnv, relay: {} },
+    ctx: persistence.ctx, recordApi: persistence.recordApi, logger: { warn: (message) => diagnostics.push(message) } });
+  t.after(() => broker.dispose());
+  const held = deferred();
+  const entered = deferred();
+  t.after(held.resolve);
+  const lock = broker.withChildLock(header.id, async () => { entered.resolve(); await held.promise; });
+  await entered.promise;
+  events.get('session/event')(persistence.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } });
+  broker.dispose();
+  held.resolve();
+  await lock;
+  // Let the discarded event task and Node's unhandled-rejection checkpoint run.
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(diagnostics, []);
+});
+
+test('Session abort listener reports unexpected failures rather than discarding them', async (t) => {
+  const f = fixture();
+  const header = makeHeader('event-abort-error', f.cwd);
+  const events = new Map();
+  const persistence = sessionPersistenceFixture(header);
+  persistence.ctx.on = (name, callback) => { events.set(name, callback); return () => events.delete(name); };
+  const diagnostics = [];
+  const broker = new RelayBroker({ config: { workspaceRoots: [f.cwd], workerEnv: f.workerEnv, relay: {} },
+    ctx: persistence.ctx, recordApi: persistence.recordApi, logger: { warn: (message) => diagnostics.push(message) } });
+  t.after(() => broker.dispose());
+  broker.abortChild = async () => { throw new Error('unexpected abort failure'); };
+  events.get('session/event')(persistence.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(diagnostics.length, 1);
+  assert.match(diagnostics[0], /Session abort failed.*unexpected abort failure/);
+});
+
+test('disposal fences pending cold recovery without cancellation writes or false worker results', async (t) => {
+  for (const storage of ['session-only', 'dual']) {
+    for (const gateAt of ['session', 'history']) {
+      await t.test(storage + ' pending ' + gateAt, async (st) => {
+        const f = fixture();
+        const id = 'disposed-recovery-child';
+        const header = makeHeader(id, f.cwd);
+        const persistence = sessionPersistenceFixture(header);
+        const stateDir = storage === 'dual' ? path.join(f.root, 'state') : undefined;
+        const config = { codexBin: process.execPath, launcher: process.execPath,
+          launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')], fixedVersion: '0.179.0',
+          workspaceRoots: [f.cwd], workerEnv: f.workerEnv, sandbox: 'workspace-write',
+          relay: { enabled: true, stateDir, waitSliceMs: 20 } };
+        const make = () => new RelayBroker({ config, ctx: persistence.ctx, recordApi: persistence.recordApi, deps: { AppServerClient, Controller } });
+        const threadId = 'thread-existing';
+        fs.writeFileSync(path.join(f.codexHome, 'state.json'), JSON.stringify({ nextThread: 2, nextTurn: 3,
+          threads: { [threadId]: { id: threadId, cwd: f.cwd, turns: [
+            { id: 'turn-old', status: 'completed', items: [{ id: 'old-answer', type: 'agentMessage', text: 'STALE RESULT' }] },
+            { id: 'turn-current', status: 'completed', items: [{ id: 'new-answer', type: 'agentMessage', text: 'CURRENT RESULT' }] },
+          ] } } }));
+        const seed = make();
+        const state = seed.ensureSession(id);
+        Object.assign(state, { loadedFromStore: true, threadId, durableBound: true, phase: 'completed',
+          lastTurnId: 'turn-old', finalTurnId: 'turn-old', finalText: 'STALE RESULT',
+          processedIds: new Set(['seed-input']), processedCount: 1, turnsOnThread: 2 });
+        await seed.persistDurable(state);
+        await seed.store.appendChain;
+        seed.dispose();
+        const old = make();
+        st.after(() => old.dispose());
+        let entered, release;
+        const started = new Promise((resolve) => { entered = resolve; });
+        const gate = new Promise((resolve) => { release = resolve; });
+        st.after(release);
+        let gated = false;
+        const pause = async (work) => {
+          const result = await work();
+          if (!gated) { gated = true; entered(); await gate; }
+          return result;
+        };
+        if (gateAt === 'session') {
+          const read = old.store.readSessionEvents.bind(old.store);
+          old.store.readSessionEvents = (...args) => pause(() => read(...args));
+        } else {
+          const runtime = old.ensureRuntime(id);
+          const call = runtime.client.call.bind(runtime.client);
+          runtime.client.call = (method, ...args) => method === 'thread/turns/list'
+            ? pause(() => call(method, ...args)) : call(method, ...args);
+        }
+        const messages = [userMsg('seed-input', 'already processed')];
+        old.nextToolCall(id);
+        const pending = old.step({ sessionId: id, messages, exec: { agent: persistence.agent } });
+        const rejected = assert.rejects(pending, /disposed/);
+        await started;
+        const oldRuntime = old.getState(id).runtime;
+        old.dispose();
+        const controllerState = oldRuntime && JSON.stringify([...oldRuntime.controller.threads]);
+        const stopped = old.getState(id);
+        const before = JSON.stringify({ phase: stopped.phase, threadId: stopped.threadId, lastTurnId: stopped.lastTurnId,
+          cancelled: [...stopped.cancelledInputIds], result: stopped.lastResult, loaded: stopped.loadedFromStore });
+        const replacement = make();
+        st.after(() => replacement.dispose());
+        const result = await replacement.step({ sessionId: id, messages, exec: { agent: persistence.agent } });
+        assert.equal(result.status, 'completed');
+        assert.equal(result.turnId, 'turn-current');
+        assert.equal(result.text, 'CURRENT RESULT');
+        await replacement.store.appendChain;
+        const events = JSON.stringify(persistence.session.events);
+        const snapshot = stateDir && fs.readFileSync(path.join(stateDir, id + '.json'), 'utf8');
+        release();
+        await rejected;
+        await old.store.appendChain.catch(() => {});
+        await old.store.cancellationAppendChain.catch(() => {});
+        assert.equal(JSON.stringify(persistence.session.events), events);
+        if (stateDir) assert.equal(fs.readFileSync(path.join(stateDir, id + '.json'), 'utf8'), snapshot);
+        assert.equal(JSON.stringify({ phase: stopped.phase, threadId: stopped.threadId, lastTurnId: stopped.lastTurnId,
+          cancelled: [...stopped.cancelledInputIds], result: stopped.lastResult, loaded: stopped.loadedFromStore }), before);
+        assert.equal(stopped.adapterCallReceipt.finished, undefined);
+        assert.equal(old.adapterSnapshot(id), undefined);
+        if (oldRuntime) assert.equal(JSON.stringify([...oldRuntime.controller.threads]), controllerState);
+        assert.equal(replacement.getState(id).cancelledInputIds.size, 0);
+        assert.deepEqual(readTranscript(f).filter((m) => ['thread/start', 'turn/start', 'turn/steer'].includes(m.method)), []);
+      });
+    }
+  }
+});
+
+test('disposal prevents queued Session state and cancellation mirrors from appending or updating disposed state', async (t) => {
+  for (const [dual, cancellation] of [[false, false], [true, false], [false, true], [true, true]]) {
+    const f = fixture();
+    const header = makeHeader('disposed-session-mirror', f.cwd);
+    const persistence = sessionPersistenceFixture(header);
+    const config = { workspaceRoots: [f.cwd], workerEnv: f.workerEnv,
+      relay: { stateDir: dual ? path.join(f.root, 'state') : undefined } };
+    const broker = new RelayBroker({ config, ctx: persistence.ctx, recordApi: persistence.recordApi });
+    t.after(() => broker.dispose());
+    const state = broker.ensureSession(header.id);
+    state.threadId = 'bound-thread';
+    state.cancelledInputIds.add('cancelled-input');
+    let entered, release;
+    const started = new Promise((resolve) => { entered = resolve; });
+    const gate = new Promise((resolve) => { release = resolve; });
+    t.after(release);
+    broker.store.ensureRecordApi = async () => { entered(); await gate; return persistence.recordApi; };
+    const pending = cancellation ? broker.store.persistCancelledInputs(state) : broker.persistDurable(state);
+    const settled = dual ? pending : assert.rejects(pending, /disposed/);
+    await started;
+    broker.dispose();
+    release();
+    await settled;
+    await assert.rejects(cancellation ? broker.store.cancellationAppendChain : broker.store.appendChain, /disposed/);
+    assert.deepEqual(persistence.session.events, []);
+    assert.equal(state.lastLoggedSignature, undefined);
+  }
+});
+
 function execOf(id, signal) {
   return {
     agent: { id },

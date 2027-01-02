@@ -24,6 +24,7 @@ class RelayPolicy {
 
   read(state) {
     const broker = this.broker;
+    broker.assertLive();
     const live = broker.resolveSessionContext(state.sessionId);
     const session = live?.session;
     if (!live || !session || String(session.header?.id ?? session.id) !== state.sessionId) {
@@ -115,16 +116,31 @@ class RelayPolicy {
   }
 
   approval(state, threadId, turnId) {
+    this.broker.assertLive();
     const current = this.read(state);
     const admitted = state.turnPolicy;
+    const runtime = state.runtime;
+    const local = runtime?.controller.threads.get(threadId);
+    // A started notification can precede the start RPC response. Accept only
+    // the controller's live turn for our already-sent start intent.
+    const earlyTurn = state.inflightOp?.kind === 'start' && state.startAdmission === state.inflightOp
+      && turnId && turnId !== state.inflightOp.expectedPrevTurnId
+      && local?.status === 'inProgress' && local.activeTurnId === turnId && local.turnId === turnId;
     if (!admitted || state.threadId !== threadId || state.abortRequested || state.policyStopPending
-      || (turnId && turnId !== (state.activeTurnId || state.lastTurnId)) || admitted.cwd !== current.cwd) throw policyChanged();
-    const epoch = state.policyEpoch, generation = state.generation, runtime = state.runtime;
+      || !turnId || (!earlyTurn && turnId !== (state.activeTurnId || state.lastTurnId))
+      || !runtime?.controller.isThreadLoaded(local) || local?.status !== 'inProgress'
+      || local.activeTurnId !== turnId || local.turnId !== turnId
+      || runtime.controller.lifetimeCtrl.signal.aborted
+      || admitted.cwd !== current.cwd) throw policyChanged();
+    const epoch = state.policyEpoch, generation = state.generation;
     const processGeneration = runtime.client.generation;
     const check = () => {
+      this.broker.assertLive();
       const live = this.read(state);
       if (state.policyEpoch !== epoch || state.generation !== generation || runtime !== state.runtime
         || runtime.client.generation !== processGeneration || state.abortRequested || state.policyStopPending
+        || runtime.controller.lifetimeCtrl.signal.aborted
+        || local.status !== 'inProgress' || local.activeTurnId !== turnId || local.turnId !== turnId
         || state.turnPolicy !== admitted || live.session !== current.session || live.key !== current.key) throw policyChanged();
       return true;
     };

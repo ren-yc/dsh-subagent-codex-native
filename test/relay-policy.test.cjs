@@ -241,6 +241,43 @@ test('remote host selection keeps the proven local directory and rejects an unav
   await assert.rejects(h.step, /could not be resolved/);
 });
 
+test('an early approval for the notified in-flight start reaches the healthy reviewer exactly once', async (t) => {
+  const h = setup(t);
+  const runtime = h.broker.ensureRuntime(h.agent.id);
+  let calls = 0;
+  runtime.controller.setAuxReviewer({ async review(request) {
+    calls += 1;
+    const state = h.broker.getState(h.agent.id);
+    assert.equal(state.activeTurnId, null);
+    assert.equal(state.lastTurnId, null);
+    assert.equal(state.inflightOp.kind, 'start');
+    assert.equal(request.taskGoal, h.messages.at(-1).content[0].text);
+    return { allow: true, reason: 'healthy early review' };
+  } });
+  h.send(JSON.stringify({ mode: 'approval', early: true, params: { command: 'npm test', cwd: h.a } }));
+  const result = await h.settle();
+  assert.equal(result.status, 'completed');
+  assert.equal(result.text, 'approval response: {"decision":"accept"}');
+  assert.equal(calls, 1);
+  assert.equal(h.transcript().filter((m) => m.method === 'turn/start').length, 1);
+  assert.deepEqual(h.transcript().filter((m) => String(m.id).startsWith('server:')).map((m) => m.result), [{ decision: 'accept' }]);
+});
+
+test('early foreign-thread and stale-turn approvals never reach a healthy reviewer', async (t) => {
+  for (const params of [{ turnId: 'foreign-turn' }, { threadId: 'foreign-thread' }, { turnId: 'turn-1' }]) {
+    const h = setup(t);
+    h.send('seed previous turn');
+    await h.settle();
+    const runtime = h.broker.getState(h.agent.id).runtime;
+    let calls = 0;
+    runtime.controller.setAuxReviewer({ async review() { calls += 1; return { allow: true }; } });
+    h.send(JSON.stringify({ mode: 'approval', early: true, params }));
+    const result = await h.settle();
+    assert.equal(result.text, 'approval response: {"decision":"decline"}');
+    assert.equal(calls, 0);
+  }
+});
+
 test('relay auxiliary review is revoked across a live policy change and a late allow cannot escape', async (t) => {
   const h = setup(t);
   let release;
@@ -249,7 +286,7 @@ test('relay auxiliary review is revoked across a live policy change and a late a
   const reviews = [];
   const runtime = h.broker.ensureRuntime(h.agent.id);
   runtime.controller.setAuxReviewer({ review: async (request) => { reviews.push(request); await gate; return { allow: true, reason: 'late allow' }; } });
-  h.send(JSON.stringify({ mode: 'approval', params: { command: 'npm test', cwd: h.a } }));
+  h.send(JSON.stringify({ mode: 'approval', early: true, params: { command: 'npm test', cwd: h.a } }));
   const working = h.step();
   await until(() => reviews.length === 1, 'relay review started');
   h.current.mode = 'read-only';

@@ -6,6 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
+const { fixture, until } = require('./helpers.cjs');
 
 const relay = { provider: 'codex-native-relay', model: 'codex-relay-v1', preset: 'codex-native-relay', maxDepth: 1 };
 const matching = {
@@ -547,4 +548,134 @@ for (const install of installs) {
     rows.forEach((entry, index) => assert.equal(entry.options, originals[index]));
     assert.equal(loader.resolve('fixed').fiber.state, 2);
   });
+
+  test('DSH ' + version + ': shared tools without a scope resolver never transfer another scope owner', async (t) => {
+    const [{ Context }, { ToolsService }, { NativeToolRegistry }, { createScope }] = await Promise.all([
+      load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-tools'), load('@deepseek-ai/dsh-tools/pipeline'), load('@deepseek-ai/dsh-scope'),
+    ]);
+    const ctx = new Context();
+    t.after(() => ctx.fiber.dispose());
+    ctx.provide('systemPrompt', systemPrompt);
+    ctx.provide('subagents', {});
+    await ctx.plugin(ToolsService).await();
+    ctx.tools.setRoot(new NativeToolRegistry());
+    const nestedAgent = { id: 'nested-mount-agent' };
+    const nested = createScope(ctx, nestedAgent);
+    t.after(() => nested.dispose());
+    const { mountRelaySubagentTool } = require('../relay/mount-tool.cjs');
+    const mount = async (scope) => {
+      let result;
+      const fiber = scope.plugin({ async apply(child) { result = await mountRelaySubagentTool(child, relay); } });
+      await fiber.await();
+      assert.equal(result.mounted, true, result.error);
+      return fiber;
+    };
+    const first = await mount(ctx);
+    const rootTool = ctx.tools.get('subagent_codex');
+    const near = await mount(nested.ctx);
+    assert.equal(ctx.tools.get('subagent_codex'), rootTool);
+    assert.notEqual(ctx.tools.get('subagent_codex', nestedAgent), rootTool);
+    await near.dispose();
+    assert.equal(ctx.tools.get('subagent_codex'), rootTool);
+    await first.dispose();
+    assert.equal(ctx.tools.get('subagent_codex'), undefined);
+  });
+
+  for (const fullHost of [false, true]) {
+    for (const unload of ['old-first', 'new-first']) {
+      test('DSH ' + version + ': overlapping ' + (fullHost ? 'exported plugins' : 'tool owners') + ' transfer ownership with ' + unload + ' unload', async (t) => {
+        const [cordis, toolApi, pipeline, loaderModule, llm] = await Promise.all([
+          load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-tools'), load('@deepseek-ai/dsh-tools/pipeline'),
+          load('@deepseek-ai/cordis-plugin-loader'), load('@deepseek-ai/dsh-llm'),
+        ]);
+        const f = fixture();
+        const ctx = new cordis.Context();
+        t.after(() => ctx.fiber.dispose());
+        ctx.provide('systemPrompt', systemPrompt);
+        ctx.provide('profileContext', { installAnchor: path.join(install, 'package.json') });
+        const presets = new Set();
+        ctx.provide('agentPresets', { async register(def) {
+          assert.equal(presets.has(def.id), false);
+          presets.add(def.id);
+          return () => presets.delete(def.id);
+        } });
+        const requests = [];
+        ctx.provide('subagents', {
+          getProvider: () => ({ name: 'spawn', continuable: true, capabilities: { agentPreset: true, agentOptions: true, depthLimit: true } }),
+          resolveMaxDepth: (depth) => depth, maxActiveSubagents: 8,
+          async startActivation(request) { requests.push(request); return { name: 'overlap-worker' }; },
+        });
+        await ctx.plugin(toolApi.ToolsService).await();
+        ctx.tools.setRoot(new pipeline.NativeToolRegistry());
+        await ctx.plugin(llm.LlmRuntime).await();
+        await ctx.plugin(loaderModule.default, { baseUrl: pathToFileURL(path.join(install, 'package.json')).href }).await();
+        const loader = ctx.get('loader');
+        let commits = 0;
+        loader.commit = () => { commits += 1; };
+        await loader.create({ id: 'legacy-row', name: '@deepseek-ai/dsh-tool-subagent', config: {
+          ...matching, agentPreset: 'legacy-preset',
+        } });
+        await loader.await();
+        const entry = loader.resolve('legacy-row');
+        const original = entry.options;
+        const baseline = ctx.tools.get('subagent_codex');
+        commits = 0;
+        const { mountRelaySubagentTool } = require('../relay/mount-tool.cjs');
+        const plugin = require('../index.cjs');
+        const mount = async (depth) => {
+          let result;
+          const fiber = ctx.plugin({ name: 'overlapping-owner-' + depth, async apply(child) {
+            if (fullHost) plugin.apply(child, { codexBin: process.execPath, launcher: process.execPath,
+              launcherPrefixArgs: [path.join(__dirname, 'mock-app-server.cjs')], fixedVersion: '0.179.0',
+              workspaceRoots: [f.cwd], relay: { enabled: true, maxDepth: depth } });
+            else result = await mountRelaySubagentTool(child, { ...relay, maxDepth: depth });
+          } });
+          await fiber.await();
+          if (fullHost) await until(() => ctx.get('codexNativeRelay')?.config.relay.maxDepth === depth
+            && ctx.get('codexNativeRelay')?.subagentTool?.mounted, 'new host relay mount');
+          else assert.equal(result.mounted, true, result.error);
+          return fiber;
+        };
+        const unique = () => assert.equal(ctx.tools.getAll().filter((d) => d.name === 'subagent_codex').length, 1);
+        const checkDepth = async (depth) => {
+          unique();
+          await ctx.tools.get('subagent_codex').execute({ prompt: 'controlled delegation' }, { agent: { id: 'lead' } });
+          assert.equal(requests.at(-1).maxDepth, depth);
+        };
+        const old = await mount(1);
+        const oldBroker = fullHost && ctx.get('codexNativeRelay').broker;
+        await checkDepth(1);
+        const fresh = await mount(3);
+        const freshBroker = fullHost && ctx.get('codexNativeRelay').broker;
+        await checkDepth(3);
+        assert.equal(entry.disabled, true);
+        if (unload === 'old-first') {
+          await old.dispose();
+          await checkDepth(3);
+          if (fullHost) {
+            assert.equal(ctx.get('codexNativeRelay').broker, freshBroker);
+            assert.equal(oldBroker.disposed, true);
+            assert.equal(freshBroker.disposed, false);
+          }
+          await fresh.dispose();
+        } else {
+          await fresh.dispose();
+          if (fullHost) {
+            await until(() => ctx.get('codexNativeRelay')?.broker === oldBroker && oldBroker.subagentTool?.mounted, 'previous live host restored');
+            await checkDepth(1);
+            assert.equal(oldBroker.disposed, false);
+          }
+          unique();
+          await old.dispose();
+        }
+        unique();
+        assert.equal(entry.options, original);
+        assert.equal(entry.fiber.state, 2);
+        assert.equal(ctx.tools.get('subagent_codex').description, baseline.description);
+        assert.equal(ctx.get('codexNativeRelay'), undefined);
+        assert.equal(presets.size, 0);
+        assert.equal(commits, 0);
+      });
+    }
+  }
 }
